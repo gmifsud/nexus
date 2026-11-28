@@ -21,7 +21,8 @@
 		"lint:obsidian": "eslint .",
 		"lint:mobile": "node scripts/check-mobile-imports.mjs",
 		"deploy": "npm run build && powershell.exe -ExecutionPolicy Bypass -File .\\postbuild.ps1",
-		"mockup:audio-editor": "node scripts/serve-mockups.mjs audio-editor-leaf-view.html"
+		"mockup:audio-editor": "node scripts/serve-mockups.mjs audio-editor-leaf-view.html",
+		"deploy:vault": "node scripts/deploy-vault.mjs --config nexus-deploy.local.json"
 	},
 	"engines": {
 		"node": ">=18.0.0"

@@ -118,3 +118,6 @@ tests/eval/test-vault/*/
 # Python bytecode from skill validator scripts
 __pycache__/
 *.pyc
+
+# Local Nexus vault deployment targets
+nexus-deploy.local.json
