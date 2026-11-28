@@ -1,3 +1,4 @@
+import type { RemoteAgentJobService } from '../../../services/remoteAgents/RemoteAgentJobService';
 /**
  * SubagentController - Manages subagent infrastructure and lifecycle
  * Location: /src/ui/chat/controllers/SubagentController.ts
@@ -11,7 +12,7 @@
  * branch conversations for subagents and coordinates their execution.
  */
 
-import { App, Component } from 'obsidian';
+import { App, Component, Notice } from 'obsidian';
 import { BranchService } from '../../../services/chat/BranchService';
 import { MessageQueueService } from '../../../services/chat/MessageQueueService';
 import { SubagentExecutor } from '../../../services/chat/SubagentExecutor';
@@ -25,30 +26,33 @@ import { shouldPassToolSchemasToProvider } from '../../../services/llm/utils/Too
 import type { PromptManagerAgent } from '../../../agents/promptManager/promptManager';
 import type { HybridStorageAdapter } from '../../../database/adapters/HybridStorageAdapter';
 import type { LLMService } from '../../../services/llm/core/LLMService';
+import type { ChatRuntimeEvent } from '../../../services/llm/runtime/ChatRuntimeEvent';
 import type { ToolSchemaInfo, AgentStatusItem, BranchViewContext, SubagentBranchMetadata } from '../../../types/branch/BranchTypes';
 import type { ConversationData, ToolCall, ChatMessage } from '../../../types/chat/ChatTypes';
 import type { StreamingController } from './StreamingController';
 import type { ToolEventCoordinator } from '../coordinators/ToolEventCoordinator';
 import { isSubagentMetadata } from '../../../types/branch/BranchTypes';
+import type { ThinkingEffort } from '../../../types/llm/ProviderTypes';
+import {
+  resolveAgentModel,
+  resolveAgentRunSettings,
+  type ConversationAgentSettings
+} from '../../../services/llm/utils/SubagentModelResolver';
+import { DEFAULT_MODELS } from '../../../services/llm/adapters/ModelRegistry';
 
-interface SubagentToolCallLike {
-  id: string;
-  type?: string;
-  name?: string;
-  displayName?: string;
-  technicalName?: string;
-  function: {
-    name: string;
-    arguments: string;
-  };
-  result?: unknown;
-  success?: boolean;
-  error?: string;
-  status?: string;
-  isVirtual?: boolean;
-  providerExecuted?: boolean;
-  isComplete?: boolean;
-  parameters?: unknown;
+/** Options the subagent executor passes to each streaming turn. */
+interface SubagentStreamOptions {
+  provider?: string;
+  model?: string;
+  systemPrompt?: string;
+  abortSignal?: AbortSignal;
+  workspaceId?: string;
+  sessionId?: string;
+  operationOrigin?: import('../../../types/tools/ToolOperationTypes').ToolExecutionOrigin;
+  operationScopeId?: string;
+  enableThinking?: boolean;
+  thinkingEffort?: ThinkingEffort;
+  temperature?: number;
 }
 
 interface SubagentResultPayload {
@@ -69,6 +73,7 @@ export interface SubagentControllerDependencies {
   promptManagerAgent: PromptManagerAgent;
   storageAdapter: HybridStorageAdapter;
   llmService: LLMService;
+  remoteAgentJobs?: RemoteAgentJobService;
 }
 
 /**
@@ -77,12 +82,14 @@ export interface SubagentControllerDependencies {
  */
 export interface SubagentContextProvider {
   getCurrentConversation: () => ConversationData | null;
-  getSelectedModel: () => { providerId?: string; modelId?: string } | null;
+  getSelectedModel: () => { providerId?: string; modelId?: string; contextWindow?: number } | null;
   getSelectedPrompt: () => { name?: string; systemPrompt?: string } | null;
   getLoadedWorkspaceData: () => Record<string, unknown> | null;
   getContextNotes: () => string[];
-  getThinkingSettings: () => { enabled?: boolean; effort?: 'low' | 'medium' | 'high' } | null;
+  getThinkingSettings: () => { enabled?: boolean; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' } | null;
   getSelectedWorkspaceId: () => string | null;
+  /** This chat's subagent settings (model, thinking, Creativity, context window). */
+  getAgentSettings?: () => ConversationAgentSettings | null;
 }
 
 /**
@@ -96,6 +103,10 @@ export interface SubagentControllerEvents {
 }
 
 export class SubagentController {
+  private remoteAgentJobs?: RemoteAgentJobService;
+  private detachRemoteJobs?: () => void;
+  private readonly displayedRemoteResults = new Set<string>();
+  private contextProvider?: SubagentContextProvider;
   private branchService: BranchService | null = null;
   private messageQueueService: MessageQueueService | null = null;
   private subagentExecutor: SubagentExecutor | null = null;
@@ -131,7 +142,7 @@ export class SubagentController {
         return null;
       }
 
-      return parsed as SubagentResultPayload;
+      return parsed;
     } catch {
       return null;
     }
@@ -179,6 +190,22 @@ export class SubagentController {
     if (this.initialized) return;
 
     try {
+      this.contextProvider = contextProvider;
+      this.remoteAgentJobs = deps.remoteAgentJobs;
+      if (deps.remoteAgentJobs) {
+        deps.promptManagerAgent.setRemoteAgentJobs(deps.remoteAgentJobs);
+        this.detachRemoteJobs = deps.remoteAgentJobs.onChange(job => {
+          getSubagentEventBus().trigger('status-changed');
+          if (job) {
+            this.events.onConversationNeedsRefresh?.(job.branchId);
+            if (job.deliveredAt !== undefined && !this.displayedRemoteResults.has(job.jobId)) {
+              this.displayedRemoteResults.add(job.jobId);
+              this.events.onConversationNeedsRefresh?.(job.parentConversationId);
+            }
+          }
+          this.events.onStatusChanged();
+        });
+      }
       // Create BranchService with ConversationService (unified model)
       // BranchService is now a facade over ConversationService
       const conversationService = deps.chatService.getConversationService() as unknown as ConversationService;
@@ -205,7 +232,7 @@ export class SubagentController {
       // Wire up to PromptManagerAgent
       deps.promptManagerAgent.setSubagentExecutor(
         this.subagentExecutor,
-        () => this.buildSubagentContext(contextProvider)
+        () => this.buildSubagentContext(contextProvider, deps.llmService)
       );
 
       // Initialize status menu if a container is provided. The optional
@@ -214,7 +241,7 @@ export class SubagentController {
       if (settingsButtonContainer) {
         this.agentStatusMenu = new AgentStatusMenu(
           settingsButtonContainer,
-          this.subagentExecutor,
+          this,
           { onOpenModal: () => this.openAgentStatusModal(contextProvider) },
           this.component,
           settingsButton
@@ -288,7 +315,7 @@ export class SubagentController {
               {}
             );
             for await (const chunk of generator) {
-              if (chunk.complete) {
+              if (chunk.event.type === 'turn.completed') {
                 break;
               }
             }
@@ -314,32 +341,13 @@ export class SubagentController {
     directToolExecutor: DirectToolExecutor
   ): (
     messages: ChatMessage[],
-    options: {
-      provider?: string;
-      model?: string;
-      systemPrompt?: string;
-      abortSignal?: AbortSignal;
-      workspaceId?: string;
-      sessionId?: string;
-    }
-  ) => AsyncGenerator<{
-    chunk: string;
-    complete: boolean;
-    toolCalls?: SubagentToolCallLike[];
-    reasoning?: string;
-  }, void, unknown> {
+    options: SubagentStreamOptions
+  ) => AsyncGenerator<ChatRuntimeEvent, void, unknown> {
     const isOpenAITool = this.isOpenAITool.bind(this);
 
     return async function* (
       messages: ChatMessage[],
-      options: {
-        provider?: string;
-        model?: string;
-        systemPrompt?: string;
-        abortSignal?: AbortSignal;
-        workspaceId?: string;
-        sessionId?: string;
-      }
+      options: SubagentStreamOptions
     ) {
       try {
         const tools = shouldPassToolSchemasToProvider(options?.provider)
@@ -351,18 +359,20 @@ export class SubagentController {
           systemPrompt: options?.systemPrompt,
           sessionId: options?.sessionId,
           workspaceId: options?.workspaceId,
+          operationOrigin: options?.operationOrigin,
+          operationScopeId: options?.operationScopeId,
+          enableThinking: options?.enableThinking,
+          thinkingEffort: options?.thinkingEffort,
+          temperature: options?.temperature,
           tools,
         };
 
-        for await (const chunk of llmService.generateResponseStream(messages, streamOptions)) {
-          if (options?.abortSignal?.aborted) return;
-
-          yield {
-            chunk: chunk.chunk || '',
-            complete: chunk.complete,
-            toolCalls: chunk.toolCalls,
-            reasoning: chunk.reasoning,
-          };
+        for await (const event of llmService.generateResponseStream(messages, streamOptions)) {
+          if (options?.abortSignal?.aborted) {
+            yield { type: 'turn.aborted', reason: 'Generation aborted by user' };
+            return;
+          }
+          yield event;
         }
       } catch (error) {
         console.error('[SubagentController] Streaming error:', error);
@@ -451,7 +461,7 @@ export class SubagentController {
   /**
    * Build context for subagent execution from current state
    */
-  private buildSubagentContext(contextProvider: SubagentContextProvider) {
+  private buildSubagentContext(contextProvider: SubagentContextProvider, llmService: LLMService) {
     const currentConversation = contextProvider.getCurrentConversation();
     const messages = currentConversation?.messages || [];
     const lastMessage = messages[messages.length - 1];
@@ -461,7 +471,27 @@ export class SubagentController {
     const selectedPrompt = contextProvider.getSelectedPrompt();
     const workspaceData = contextProvider.getLoadedWorkspaceData();
     const contextNotes = contextProvider.getContextNotes() || [];
-    const thinkingSettings = contextProvider.getThinkingSettings();
+    const conversationAgent = contextProvider.getAgentSettings?.() ?? undefined;
+    const agentDefaults = llmService.getAgentDefaults();
+
+    // Subagents use the subagent model: this chat's, then the default, then
+    // the chat model when it is a cloud model, then any cloud provider.
+    const agentModel = resolveAgentModel({
+      conversation: conversationAgent,
+      defaultAgent: agentDefaults.model,
+      chat: { provider: selectedModel?.providerId, model: selectedModel?.modelId },
+      availableProviders: llmService.getAvailableProviders(),
+      defaultModelFor: provider => DEFAULT_MODELS[provider]
+    });
+    const isChatModel = agentModel.provider === selectedModel?.providerId
+      && agentModel.model === selectedModel?.modelId;
+    const runSettings = resolveAgentRunSettings({
+      provider: agentModel.provider,
+      model: agentModel.model,
+      conversation: conversationAgent,
+      defaults: agentDefaults,
+      advertisedContextWindow: isChatModel ? selectedModel?.contextWindow : undefined
+    });
 
     return {
       conversationId: currentConversation?.id || 'unknown',
@@ -470,14 +500,17 @@ export class SubagentController {
       sessionId,
       source: 'internal' as const,
       isSubagentBranch: false,
-      provider: selectedModel?.providerId,
-      model: selectedModel?.modelId,
+      provider: agentModel.provider || undefined,
+      model: agentModel.model || undefined,
       agentPrompt: selectedPrompt?.systemPrompt,
       agentName: selectedPrompt?.name,
       workspaceData: workspaceData ?? undefined,
       contextNotes,
-      thinkingEnabled: thinkingSettings?.enabled,
-      thinkingEffort: thinkingSettings?.effort,
+      thinkingEnabled: runSettings.thinking.enabled,
+      thinkingEffort: runSettings.thinking.effort,
+      temperature: runSettings.temperature,
+      contextWindow: runSettings.contextWindow,
+      conversationAgent,
     };
   }
 
@@ -492,6 +525,14 @@ export class SubagentController {
    * Cancel a running subagent
    */
   cancelSubagent(subagentId: string): boolean {
+    if (this.remoteAgentJobs?.getActiveSubagents().some(job => job.subagentId === subagentId)) {
+      void this.remoteAgentJobs.cancelSubagent(subagentId).catch(() => {
+        console.error('[SubagentController] Could not persist remote stop request');
+        new Notice('Could not save the remote stop request. Please try again.');
+      });
+      // This acknowledges a stop request; actual terminal state comes from the server.
+      return true;
+    }
     if (!this.subagentExecutor) return false;
     const cancelled = this.subagentExecutor.cancelSubagent(subagentId);
     if (cancelled) {
@@ -504,7 +545,13 @@ export class SubagentController {
    * Get agent status list for UI
    */
   getAgentStatusList(): AgentStatusItem[] {
-    return this.subagentExecutor?.getAgentStatusList() || [];
+    const conversation = this.contextProvider?.getCurrentConversation();
+    const parentId = typeof conversation?.metadata?.parentConversationId === 'string'
+      ? conversation.metadata.parentConversationId : conversation?.id;
+    return [
+      ...(this.subagentExecutor?.getAgentStatusList() ?? []),
+      ...(this.remoteAgentJobs?.getActiveSubagents() ?? []),
+    ].filter(job => !parentId || job.conversationId === parentId);
   }
 
   /**
@@ -565,7 +612,7 @@ export class SubagentController {
     const currentConversation = contextProvider.getCurrentConversation();
     const modal = new AgentStatusModal(
       this.app,
-      this.subagentExecutor,
+      this,
       {
         onViewBranch: (branchId) => {
           if (this.navigationCallback) {
@@ -604,7 +651,7 @@ export class SubagentController {
     const currentConversation = contextProvider.getCurrentConversation();
     const modal = new AgentStatusModal(
       this.app,
-      this.subagentExecutor,
+      this,
       callbacks,
       this.branchService,
       currentConversation?.id ?? null
@@ -623,6 +670,11 @@ export class SubagentController {
    * Cleanup resources
    */
   cleanup(): void {
+    this.detachRemoteJobs?.();
+    this.detachRemoteJobs = undefined;
+    this.displayedRemoteResults.clear();
+    this.remoteAgentJobs = undefined;
+    this.contextProvider = undefined;
     this.agentStatusMenu?.cleanup();
     this.subagentExecutor = null;
     this.branchService = null;

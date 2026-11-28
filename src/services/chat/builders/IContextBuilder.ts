@@ -9,6 +9,7 @@
  */
 
 import { ConversationData, ChatMessage, ToolCall } from '../../../types/chat/ChatTypes';
+import type { AnthropicThinkingBlock } from '../../../types/llm/ProviderTypes';
 
 /**
  * OpenAI-format tool call (for streaming/continuation)
@@ -22,10 +23,20 @@ export interface LLMToolCall {
   };
   /** Reasoning content from thinking models */
   reasoning?: string;
-  /** Thought signature for Google models */
+  /**
+   * Thought signature for Google models. The adapter's ToolCall and the stored
+   * ChatTypes.ToolCall carry it as `thought_signature`; `thoughtSignature` is
+   * the older spelling some callers still set. Builders must accept both.
+   */
+  thought_signature?: string;
   thoughtSignature?: string;
   /** Source format for custom models */
   sourceFormat?: 'bracket' | 'xml' | 'native';
+  /** Provider-issued blocks that must be replayed exactly before Anthropic tool_use. */
+  anthropic_thinking_blocks?: AnthropicThinkingBlock[];
+  /** Original Anthropic assistant content, including native server tool blocks. */
+  anthropic_response_content?: Array<Record<string, unknown>>;
+  mistral_assistant_content?: Array<Record<string, unknown>>;
 }
 
 /**
@@ -48,13 +59,17 @@ export interface ToolExecutionResult {
  * Content block for Anthropic-style messages
  */
 export interface LLMContentBlock {
-  type: 'text' | 'tool_use' | 'tool_result';
+  type: 'text' | 'tool_use' | 'tool_result' | 'thinking' | 'redacted_thinking';
   text?: string;
   id?: string;
   name?: string;
   input?: Record<string, unknown>;
   tool_use_id?: string;
+  is_error?: boolean;
   content?: string;
+  thinking?: string;
+  signature?: string;
+  data?: string;
 }
 
 /**
@@ -93,7 +108,7 @@ export interface GoogleMessage {
  */
 export interface OpenAIMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string | LLMContentBlock[] | null;
+  content: string | LLMContentBlock[] | Array<Record<string, unknown>> | null;
   tool_calls?: LLMToolCall[];
   tool_call_id?: string;
   name?: string;

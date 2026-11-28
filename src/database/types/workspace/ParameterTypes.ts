@@ -92,6 +92,15 @@ export interface LoadWorkspaceResult extends CommonResult {
     };
     workflows: string[];
     workflowDefinitions?: WorkspaceWorkflowDefinition[];
+    availableWorkflows?: import('../../../services/workspace/WorkspaceSummaryService').WorkflowSummary[];
+    loadedWorkflow?: Omit<import('../../../services/instructions/types').PreparedWorkflow, 'preloadedTools'> | null;
+    preloadedTools?: import('../../../agents/toolManager/types').CliToolSchema[];
+    workflowActivation?: {
+      workspaceId: string;
+      selection: import('../../../services/instructions/types').WorkflowSelection | null;
+      previousSelection: import('../../../services/instructions/types').WorkflowSelection | null;
+      activeSkills: string[];
+    };
     workspaceStructure: string[];
     recentFiles: Array<{
       path: string;
@@ -134,6 +143,40 @@ export interface LoadWorkspaceResult extends CommonResult {
       hasPreviousPage: boolean;
     };
   };
+  /**
+   * Present only when the requested identifier did not match a workspace
+   * exactly. Either reports the near-miss that was resolved and loaded, or
+   * carries the shortlist to pick from so the caller never has to guess again.
+   */
+  resolution?: WorkspaceResolutionReport;
+}
+
+/**
+ * Miss-recovery report attached to loadWorkspace when the requested workspace
+ * name or ID was not an exact match.
+ */
+export interface WorkspaceResolutionReport {
+  /** The identifier the caller asked for. */
+  requested: string;
+  /** Whether a near-miss was confidently resolved and loaded anyway. */
+  autoResolved: boolean;
+  /** The workspace actually loaded, when autoResolved is true. */
+  resolvedTo?: {
+    id: string;
+    name: string;
+  };
+  /** Ranked alternatives when nothing was auto-resolved. */
+  candidates?: Array<{
+    id: string;
+    name: string;
+    description?: string;
+    rootFolder: string;
+    score: number;
+  }>;
+  /** Every workspace available, listed when nothing matched at all. */
+  availableWorkspaces?: string[];
+  /** Human/agent-readable explanation plus the exact next command to run. */
+  note: string;
 }
 
 /**
@@ -210,6 +253,7 @@ export interface LoadStateResult extends CommonResult {
 // Legacy parameter types for backward compatibility
 export interface LoadWorkspaceParameters extends CommonParameters {
   workspace: string;
+  workflow?: string;
   limit?: number; // Optional limit for sessions, states, and recentActivity (default: 3)
   recursive?: boolean; // Show full recursive structure (true) or top-level folders only (false, default)
 }
@@ -228,6 +272,17 @@ export interface ListWorkspacesParameters extends CommonParameters {
   sortBy?: 'name' | 'created' | 'lastAccessed';
   order?: 'asc' | 'desc';
   limit?: number;
+}
+
+export interface SearchWorkspacesParameters extends CommonParameters {
+  query: string;
+  limit?: number;
+  includeArchived?: boolean;
+  /**
+   * When true, auto-load the match if the search returns exactly one.
+   * Strict by design: 0 or 2+ matches never auto-load.
+   */
+  load?: boolean;
 }
 
 export interface EditWorkspaceParameters extends CommonParameters {
@@ -276,7 +331,39 @@ export interface ListWorkspacesResult extends CommonResult {
       rootFolder: string;
       lastAccessed: number;
       childCount: number;
+      workflows?: import('../../../services/workspace/WorkspaceSummaryService').WorkflowSummary[];
+      workflowCount?: number;
+      workflowsTruncated?: boolean;
     }>;
+  };
+}
+
+export interface SearchWorkspacesMatch {
+  id: string;
+  name: string;
+  description?: string;
+  rootFolder: string;
+  lastAccessed: number;
+  /** Relevance score from WorkspaceMatcher (higher is better). */
+  score: number;
+  /** Fields that contributed to the score. */
+  matchedOn: string[];
+  workflows?: import('../../../services/workspace/WorkspaceSummaryService').WorkflowSummary[];
+  workflowCount?: number;
+  workflowsTruncated?: boolean;
+}
+
+export interface SearchWorkspacesResult extends CommonResult {
+  data: {
+    query: string;
+    matches: SearchWorkspacesMatch[];
+    /** Match count before `limit` truncation — this drives the auto-load decision. */
+    totalMatches: number;
+    autoLoaded: boolean;
+    /** Full loadWorkspace payload, present only when autoLoaded is true. */
+    workspace?: unknown;
+    /** Next-step steer for the caller when nothing was auto-loaded. */
+    nudge?: string;
   };
 }
 

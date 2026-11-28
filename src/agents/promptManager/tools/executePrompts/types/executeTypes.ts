@@ -1,5 +1,7 @@
+import type { ConversationAgentSettings } from '../../../../../services/llm/utils/SubagentModelResolver';
+import type { ThinkingEffort } from '../../../../../types/llm/ProviderTypes';
 import { CommonParameters } from '../../../../../types';
-import { AspectRatio } from '../../../../../services/llm/types/ImageTypes';
+import { AspectRatio, ImageComplexity, ImageVectorOrAnimationFormat, NanoBananaImageSize } from '../../../../../services/llm/types/ImageTypes';
 
 /**
  * Parameters for batch LLM prompt execution
@@ -59,7 +61,7 @@ export interface ImageGenerationRequest extends BaseBatchRequest {
   /** The prompt text describing the image to generate */
   prompt: string;
   /** Image generation provider — defaults to user settings or first available */
-  provider?: 'google' | 'openrouter';
+  provider?: 'google' | 'openrouter' | 'openai';
   /** Image generation model — defaults to user settings or first available for provider */
   model?: string;
   /** Image aspect ratio */
@@ -68,6 +70,12 @@ export interface ImageGenerationRequest extends BaseBatchRequest {
   savePath: string;
   /** Reference images for style/composition guidance (vault-relative paths) */
   referenceImages?: string[];
+  imageSize?: NanoBananaImageSize;
+  complexity?: ImageComplexity;
+  outputFormat?: ImageVectorOrAnimationFormat;
+  frameCount?: number;
+  frameDurationMs?: number;
+  markupImage?: string;
 }
 
 /**
@@ -105,12 +113,18 @@ export interface TextPromptConfig {
 export interface ImagePromptConfig {
   type: 'image';
   prompt: string;
-  provider?: 'google' | 'openrouter';
+  provider?: 'google' | 'openrouter' | 'openai';
   model?: string;
   aspectRatio?: AspectRatio;
   savePath: string;
   /** Reference images for style/composition guidance (vault-relative paths) */
   referenceImages?: string[];
+  imageSize?: NanoBananaImageSize;
+  complexity?: ImageComplexity;
+  outputFormat?: ImageVectorOrAnimationFormat;
+  frameCount?: number;
+  frameDurationMs?: number;
+  markupImage?: string;
   id?: string;
   sequence?: number;
   parallelGroup?: string;
@@ -148,6 +162,12 @@ export interface ContentAction {
 export interface ExecutionContext {
   sessionId?: string;
   context?: unknown;
+  /**
+   * Subagent settings of the internal chat that called the tool, when the
+   * call came from that chat. Absent for MCP calls and automations, which
+   * use the defaults.
+   */
+  agentSettings?: ConversationAgentSettings;
   previousResults: Map<number, InternalExecutionResult[]>;
   allResults: InternalExecutionResult[];
 }
@@ -163,6 +183,11 @@ export interface PromptExecutionParams {
   model?: string;
   workspace?: string;
   sessionId?: string;
+  /** Agent Creativity; omitted for models that reject sampling parameters. */
+  temperature?: number;
+  /** Agent thinking, already gated for models that cannot think. */
+  enableThinking?: boolean;
+  thinkingEffort?: ThinkingEffort;
 }
 
 /**
@@ -177,6 +202,8 @@ export interface PromptExecutionResult {
   savedTo?: string;
   /** Path where image was saved */
   imagePath?: string;
+  /** Set when a parameter had no effect or a retired image model was swapped */
+  note?: string;
   /** Only included on failure */
   error?: string;
 }
@@ -191,6 +218,7 @@ export interface InternalExecutionResult {
   success: boolean;
   response?: string;
   imagePath?: string;
+  note?: string;
   provider?: string;
   model?: string;
   /** Name of the custom prompt used (if any) */

@@ -16,22 +16,26 @@ import { IOAuthProvider, OAuthProviderConfig, OAuthResult } from '../IOAuthProvi
 import { ProviderHttpClient } from '../../llm/adapters/shared/ProviderHttpClient';
 
 /** Public OAuth client ID shared across Codex CLI tools (Cline, OpenCode, Roo Code) */
-const CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
+export const CODEX_OAUTH_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
+const CLIENT_ID = CODEX_OAUTH_CLIENT_ID;
 
 /** OpenAI OAuth issuer */
-const ISSUER = 'https://auth.openai.com';
+export const CODEX_OAUTH_ISSUER = 'https://auth.openai.com';
+const ISSUER = CODEX_OAUTH_ISSUER;
 
 /** Authorization endpoint */
 const AUTH_ENDPOINT = `${ISSUER}/oauth/authorize`;
 
 /** Token exchange and refresh endpoint */
-const TOKEN_ENDPOINT = `${ISSUER}/oauth/token`;
+export const CODEX_OAUTH_TOKEN_ENDPOINT = `${ISSUER}/oauth/token`;
+const TOKEN_ENDPOINT = CODEX_OAUTH_TOKEN_ENDPOINT;
 
 /**
  * JWT claims structure from OpenAI id_token / access_token.
  * Used to extract the chatgpt_account_id needed for API calls.
  */
 interface IdTokenClaims {
+  exp?: number;
   chatgpt_account_id?: string;
   organizations?: Array<{ id: string }>;
   email?: string;
@@ -67,6 +71,16 @@ function parseJwtClaims(token: string): IdTokenClaims | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Expiry of an access token, in epoch ms, read from its own `exp` claim.
+ * Prefer this over the synced `oauth.expiresAt`: tokens are per device, so the
+ * synced value may describe another device's token.
+ */
+export function readAccessTokenExpiry(accessToken: string): number | undefined {
+  const exp = parseJwtClaims(accessToken)?.exp;
+  return typeof exp === 'number' && Number.isFinite(exp) && exp > 0 ? exp * 1000 : undefined;
 }
 
 /**

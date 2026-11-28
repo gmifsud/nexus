@@ -9,18 +9,18 @@ jest.mock('obsidian', () => {
       this.plugin = plugin;
       this.containerEl = {} as HTMLElement;
     }
+
+    hide(): void {}
   }
 
   return {
-    App: jest.fn(),
-    Plugin: jest.fn(),
+    ...jest.requireActual('../mocks/obsidian'),
     PluginSettingTab,
     Notice: jest.fn(),
     ButtonComponent: jest.fn(),
     FileSystemAdapter: jest.fn(),
-    Platform: { isMobile: false, isDesktop: true },
   };
-}, { virtual: true });
+});
 
 const mockDefaultsTab = jest.fn().mockImplementation(() => ({
   destroy: jest.fn()
@@ -32,6 +32,9 @@ const mockPromptsTab = jest.fn().mockImplementation(() => ({
   destroy: jest.fn()
 }));
 const mockProvidersTab = jest.fn().mockImplementation(() => ({
+  destroy: jest.fn()
+}));
+const mockRemoteAgentsTab = jest.fn().mockImplementation(() => ({
   destroy: jest.fn()
 }));
 const mockAppsTab = jest.fn().mockImplementation(() => ({
@@ -52,10 +55,6 @@ jest.mock('../../src/utils/platform', () => ({
   supportsMCPBridge: jest.fn().mockReturnValue(false)
 }));
 
-jest.mock('../../src/settings/getStartedStatus', () => ({
-  getConfigStatus: jest.fn().mockReturnValue('nexus-configured'),
-  hasConfiguredProviders: jest.fn().mockReturnValue(true)
-}));
 
 jest.mock('../../src/components/UnifiedTabs', () => ({
   UnifiedTabs: jest.fn().mockImplementation((options) => {
@@ -68,6 +67,7 @@ jest.mock('../../src/components/UnifiedTabs', () => ({
         return pane;
       }),
       destroy: jest.fn(),
+      activateTab: jest.fn(),
       getActiveTab: jest.fn().mockReturnValue(options.defaultTab || 'defaults')
     };
   })
@@ -81,12 +81,16 @@ jest.mock('../../src/settings/tabs/WorkspacesTab', () => ({
   WorkspacesTab: mockWorkspacesTab
 }));
 
-jest.mock('../../src/settings/tabs/PromptsTab', () => ({
-  PromptsTab: mockPromptsTab
+jest.mock('../../src/settings/tabs/InstructionsTab', () => ({
+  InstructionsTab: mockPromptsTab
 }));
 
 jest.mock('../../src/settings/tabs/ProvidersTab', () => ({
   ProvidersTab: mockProvidersTab
+}));
+
+jest.mock('../../src/settings/tabs/RemoteAgentsTab', () => ({
+  RemoteAgentsTab: mockRemoteAgentsTab
 }));
 
 jest.mock('../../src/settings/tabs/AppsTab', () => ({
@@ -97,19 +101,7 @@ jest.mock('../../src/settings/tabs/DataTab', () => ({
   DataTab: mockDataTab
 }));
 
-jest.mock('../../src/components/Accordion', () => ({
-  Accordion: jest.fn().mockImplementation(() => ({
-    rootEl: {
-      addClass: jest.fn()
-    },
-    getContentEl: jest.fn().mockReturnValue({
-      addClass: jest.fn()
-    }),
-    unload: jest.fn()
-  }))
-}));
-
-import { createMockElement } from '../helpers/mockFactories';
+import { createFakeRoot } from '../mocks/obsidian/dom';
 import { SettingsView } from '../../src/settings/SettingsView';
 
 describe('SettingsView data tab wiring', () => {
@@ -119,7 +111,8 @@ describe('SettingsView data tab wiring', () => {
     };
     const settingsManager = {
       settings: {
-        llmProviders: {},
+        // A configured provider, so the first-run Get started page stays out of the way.
+        llmProviders: { providers: { openai: { enabled: true, apiKey: 'test-key' } } },
         availableUpdateVersion: undefined,
         storage: {
           schemaVersion: 2,
@@ -134,7 +127,7 @@ describe('SettingsView data tab wiring', () => {
       plugin as never,
       settingsManager as never
     );
-    (view as unknown as { containerEl: HTMLElement }).containerEl = createMockElement('div') as unknown as HTMLElement;
+    (view as unknown as { containerEl: HTMLElement }).containerEl = createFakeRoot() as unknown as HTMLElement;
 
     view.display();
 
@@ -148,3 +141,4 @@ describe('SettingsView data tab wiring', () => {
     expect(mockDataTab).toHaveBeenCalled();
   });
 });
+

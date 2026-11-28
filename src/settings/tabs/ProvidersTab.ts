@@ -10,8 +10,9 @@
  * Note: Default provider/model/thinking settings moved to DefaultsTab
  */
 
-import { App, Notice } from 'obsidian';
+import { App, Notice, Setting } from 'obsidian';
 import { SettingsRouter } from '../SettingsRouter';
+import { ConfirmModal } from '../components/ConfirmModal';
 import { LLMProviderSettings, LLMProviderConfig } from '../../types/llm/ProviderTypes';
 import { LLMProviderModal, LLMProviderModalConfig } from '../../components/LLMProviderModal';
 import { LLMProviderManager } from '../../services/llm/providers/ProviderManager';
@@ -24,6 +25,11 @@ import type { OAuthModalConfig, SecondaryOAuthProviderConfig } from '../../compo
 import { OAuthService } from '../../services/oauth/OAuthService';
 import { ClaudeCodeAuthService } from '../../services/external/ClaudeCodeAuthService';
 import { GeminiCliAuthService } from '../../services/external/GeminiCliAuthService';
+import { BRAND_NAME } from '../../constants/branding';
+import { OpenAICompatibleModal } from '../../components/openai-compatible/OpenAICompatibleModal';
+import { isCompatibleEndpoint } from '../../components/openai-compatible/OpenAICompatibleEditSession';
+import { releaseRaisedContextOverrides } from '../../services/llm/adapters/openai-compatible/OpenAICompatibleConfig';
+import { getDeviceOAuthState, usesDeviceOAuthTokens } from '../../services/oauth/DeviceOAuthState';
 
 /**
  * Provider display configuration
@@ -108,9 +114,9 @@ export class ProvidersTab {
             category: 'cloud'
         },
         'google-gemini-cli': {
-            name: 'Gemini CLI',
-            keyFormat: 'Local Gemini CLI Google login required',
-            signupUrl: 'https://github.com/google-gemini/gemini-cli',
+            name: 'Antigravity CLI',
+            keyFormat: 'Local Antigravity CLI Google login required',
+            signupUrl: 'https://antigravity.google/docs/cli/acp/',
             category: 'cloud'
         },
         mistral: {
@@ -194,17 +200,41 @@ export class ProvidersTab {
             }, this.services.app.vault);
         }
 
-        // Attach OAuth configs to providers that support it (desktop only)
+        // Desktop uses a localhost callback server; mobile Codex uses device-code OAuth.
         if (isDesktop()) {
             this.attachOAuthConfigs();
+        } else {
+            this.attachMobileCodexOAuthConfig();
         }
 
         this.render();
     }
 
+    /** Attach mobile Codex device-code login without a localhost callback server. */
+    private attachMobileCodexOAuthConfig(): void {
+        this.providerConfigs['openai-codex'].oauthConfig = {
+            providerLabel: 'ChatGPT',
+            startFlow: (_params, onDeviceCode, signal) => this.startCodexDeviceFlow(onDeviceCode, signal),
+        };
+    }
+
+    private async startCodexDeviceFlow(
+        onDeviceCode?: (userCode: string, verificationUri: string) => void,
+        signal?: AbortSignal,
+    ): Promise<{ success: boolean; apiKey?: string; refreshToken?: string; expiresAt?: number; metadata?: Record<string, string>; error?: string }> {
+        try {
+            const { OpenAICodexDeviceAuth } = await import('../../services/oauth/providers/OpenAICodexDeviceAuth');
+            const result = await new OpenAICodexDeviceAuth().start((code, url) => onDeviceCode?.(code, url), signal);
+            return { success: true, apiKey: result.apiKey, refreshToken: result.refreshToken, expiresAt: result.expiresAt, metadata: result.metadata };
+        } catch (error) {
+            return { success: false, error: error instanceof Error ? error.message : 'Codex device login failed' };
+        }
+    }
+
     /**
      * Attach OAuth configurations to providers that support OAuth connect.
-     * Only called on desktop where the OAuth callback server can run.
+     * Desktop only: these flows need the localhost callback server or Electron.
+     * Mobile Codex login is attached by attachMobileCodexOAuthConfig().
      */
     private attachOAuthConfigs(): void {
         const oauthService = OAuthService.getInstance();
@@ -215,13 +245,13 @@ export class ProvidersTab {
                 providerLabel: 'OpenRouter',
                 preAuthFields: [
                     {
-                        key: 'key_name',
+                        key: 'key_label',
                         label: 'Key label',
-                        defaultValue: 'Claudesidian MCP',
+                        defaultValue: BRAND_NAME,
                         required: false,
                     },
                     {
-                        key: 'limit',
+                        key: 'credit_limit',
                         label: 'Credit limit (optional)',
                         placeholder: 'Leave blank for unlimited',
                         required: false,
@@ -252,7 +282,7 @@ export class ProvidersTab {
                     providerLabel: 'GitHub Copilot',
                     experimental: true,
                     experimentalWarning: 'This connects via an undocumented GitHub Copilot proxy. Requires an active GitHub Copilot subscription.',
-                    startFlow: (_params, onDeviceCode) => this.startGithubCopilotDeviceFlow(onDeviceCode),
+                    startFlow: (_params, onDeviceCode, signal) => this.startGithubCopilotDeviceFlow(onDeviceCode, signal),
                 },
             };
         }
@@ -298,7 +328,7 @@ export class ProvidersTab {
 
     /**
      * Check Gemini CLI auth status. The plugin does not initiate auth —
-     * users must authenticate externally via `gemini` in their terminal.
+     * users sign in through Antigravity CLI in their terminal.
      */
     private async startGeminiCliConnectFlow(): Promise<{ success: boolean; apiKey?: string; metadata?: Record<string, string>; error?: string }> {
         const authService = new GeminiCliAuthService(this.services.app);
@@ -310,12 +340,13 @@ export class ProvidersTab {
      * Bypasses OAuthService.startFlow() since device flow has no redirect callback.
      */
     private async startGithubCopilotDeviceFlow(
-        onDeviceCode?: (userCode: string, verificationUri: string) => void
+        onDeviceCode?: (userCode: string, verificationUri: string) => void,
+        signal?: AbortSignal
     ): Promise<{ success: boolean; apiKey?: string; error?: string }> {
         try {
             const { GithubCopilotOAuthProvider } = await import('../../services/oauth/providers/GithubCopilotOAuthProvider');
             const provider = new GithubCopilotOAuthProvider();
-            const result = await provider.startDeviceFlow(onDeviceCode);
+            const result = await provider.startDeviceFlow(onDeviceCode, signal);
             return {
                 success: true,
                 apiKey: result.apiKey,
@@ -402,14 +433,88 @@ export class ProvidersTab {
     render(): void {
         this.container.empty();
 
-        // Provider groups only - defaults moved to DefaultsTab
+        // Opt-in secure key storage, then the provider groups.
+        this.renderSecuritySection();
         this.renderProviders();
+    }
+
+    /**
+     * Render the opt-in toggle that moves API keys into Obsidian's device-local
+     * secretStorage and out of the synced data.json. Disabled (with an
+     * explanatory note) when secretStorage is unavailable (Obsidian < 1.11.4).
+     */
+    private renderSecuritySection(): void {
+        const settings = this.services.settings;
+        const available = settings.isSecretStorageAvailable();
+        const enabled = settings.settings.secureApiKeyStorage === true;
+
+        new Setting(this.container)
+            .setName('Store API keys in secure storage')
+            .setDesc(available
+                ? 'Keep API keys in Obsidian’s device-local secure storage instead of the synced settings file. Keys never sync, so you’ll re-enter them once on each device.'
+                : 'Requires Obsidian 1.11.4 or later. On this version, API keys are stored in the settings file.')
+            .addToggle((toggle) => {
+                toggle
+                    .setValue(enabled)
+                    .setDisabled(!available)
+                    .onChange((value) => {
+                        void this.handleSecureStorageToggle(value);
+                    });
+            });
+    }
+
+    /**
+     * Confirm the security-toggle change, apply it, then re-render. A cancelled
+     * confirm re-renders with the unchanged value, resetting the toggle.
+     */
+    private async handleSecureStorageToggle(enable: boolean): Promise<void> {
+        const app = this.services.app;
+        const confirmed = enable
+            ? await ConfirmModal.confirm(app, {
+                variant: 'archive',
+                title: 'Move API keys to secure storage?',
+                body: 'Your API keys will be moved into Obsidian’s device-local secure storage and removed from the synced settings file. You’ll need to re-enter each key once on your other devices.',
+                ctaLabel: 'Move keys'
+            })
+            : await ConfirmModal.confirm(app, {
+                variant: 'remove',
+                title: 'Disable secure storage?',
+                body: 'Your API keys will be written back into the synced settings file and removed from secure storage. They will sync across your devices again.',
+                ctaLabel: 'Disable'
+            });
+
+        if (!confirmed) {
+            this.render();
+            return;
+        }
+
+        try {
+            await this.services.settings.setSecureApiKeyStorage(enable);
+            new Notice(enable ? 'API keys moved to secure storage' : 'Secure storage disabled');
+        } catch (error) {
+            console.error('Failed to update secure key storage:', error);
+            new Notice('Failed to update secure key storage');
+        }
+        this.render();
     }
 
     /**
      * Build ProviderCardItem from provider ID and current settings
      */
     private buildProviderCardItem(providerId: string, settings: LLMProviderSettings): ProviderCardItem | null {
+        if (providerId === 'openai-compatible') {
+            const count = Object.values(settings.providers).filter(isCompatibleEndpoint).length;
+            return {
+                id: providerId,
+                providerId,
+                name: 'OpenAI-compatible',
+                description: `${count} ${count === 1 ? 'endpoint' : 'endpoints'} · local or hosted`,
+                isEnabled: false,
+                showToggle: false,
+                category: 'local',
+                comingSoon: false,
+            };
+        }
         const displayConfig = this.providerConfigs[providerId];
         if (!displayConfig) return null;
 
@@ -443,10 +548,10 @@ export class ProvidersTab {
         if (!isDesktop()) {
             this.container.createEl('p', {
                 cls: 'setting-item-description',
-                text: 'On mobile, only fetch-based providers are supported. Configure local providers and SDK-based providers on desktop.'
+                text: 'Configure a supported provider or an OpenAI-compatible endpoint reachable from this device.'
             });
 
-            const items = [...MOBILE_COMPATIBLE_PROVIDERS]
+            const items = [...new Set(['openai-compatible', ...MOBILE_COMPATIBLE_PROVIDERS])]
                 .map(id => this.buildProviderCardItem(id, settings))
                 .filter((item): item is ProviderCardItem => item !== null);
 
@@ -467,6 +572,10 @@ export class ProvidersTab {
                     },
                     onEdit: (item) => {
                         if (item.comingSoon) return;
+                        if (item.providerId === 'openai-compatible') {
+                            this.openCompatibleModal();
+                            return;
+                        }
                         const displayConfig = this.providerConfigs[item.providerId];
                         const providerConfig = settings.providers[item.providerId] || { apiKey: '', enabled: false };
                         if (displayConfig) {
@@ -486,11 +595,14 @@ export class ProvidersTab {
         const groups: CardGroup<ProviderCardItem>[] = [];
 
         if (supportsLocalLLM()) {
-            const localItems = ['webllm', 'ollama', 'lmstudio']
+            const localItems = ['webllm', 'ollama', 'lmstudio', 'openai-compatible']
                 .map(id => this.buildProviderCardItem(id, settings))
                 .filter((item): item is ProviderCardItem => item !== null);
 
-            groups.push({ title: 'LOCAL PROVIDERS', items: localItems });
+            groups.push({ title: 'LOCAL & CUSTOM PROVIDERS', items: localItems });
+        } else {
+            const custom = this.buildProviderCardItem('openai-compatible', settings);
+            if (custom) groups.push({ title: 'CUSTOM PROVIDERS', items: [custom] });
         }
 
         const cloudIds = ['openai', 'anthropic', 'google', 'mistral', 'groq', 'deepseek', 'deepgram', 'assemblyai', 'openrouter', 'requesty', 'perplexity', 'github-copilot'];
@@ -517,6 +629,10 @@ export class ProvidersTab {
                 },
                 onEdit: (item) => {
                     if (item.comingSoon) return;
+                    if (item.providerId === 'openai-compatible') {
+                        this.openCompatibleModal();
+                        return;
+                    }
                     const displayConfig = this.providerConfigs[item.providerId];
                     const providerConfig = settings.providers[item.providerId] || { apiKey: '', enabled: false };
                     if (displayConfig) {
@@ -531,6 +647,28 @@ export class ProvidersTab {
         });
     }
 
+    private openCompatibleModal(): void {
+        new OpenAICompatibleModal(this.services.app, {
+            getProviders: () => this.getSettings().providers,
+            save: async (id, config) => {
+                const settings = this.getSettings();
+                const previous = settings.providers[id];
+                const released = releaseRaisedContextOverrides(id, previous, config,
+                    [settings.contextWindowOverrides, settings.agentContextWindowOverrides]);
+                settings.providers[id] = config;
+                try {
+                    await this.saveSettings();
+                    this.render();
+                } catch (error) {
+                    if (previous) settings.providers[id] = previous;
+                    else delete settings.providers[id];
+                    for (const { map, key, value } of released) map[key] = value;
+                    throw error;
+                }
+            },
+        }).open();
+    }
+
     /**
      * Check if a provider is configured
      */
@@ -540,7 +678,9 @@ export class ProvidersTab {
         if (providerId === 'webllm') return true;
         if (providerId === 'anthropic-claude-code') return !!config.oauth?.connected;
         if (providerId === 'google-gemini-cli') return !!config.oauth?.connected;
-        if (providerId === 'github-copilot') return !!(config.oauth?.connected && config.apiKey);
+        if (usesDeviceOAuthTokens(config.driverKind ?? providerId)) {
+            return getDeviceOAuthState(config.driverKind ?? providerId, config).connected;
+        }
         // Other providers need an API key
         return !!config.apiKey;
     }
@@ -604,18 +744,18 @@ export class ProvidersTab {
 
             secondaryOAuthProvider = {
                 providerId: 'google-gemini-cli',
-                providerLabel: 'Gemini CLI',
-                description: 'Use Gemini models through the desktop CLI. Authenticate by running `gemini` in your terminal first.',
+                providerLabel: 'Antigravity CLI',
+                description: 'Use Gemini models through the Antigravity CLI. Install `agy`, then run `agy acp --login` in your terminal to sign in with Google.',
                 config: { ...geminiCliConfig },
                 oauthConfig: {
-                    providerLabel: 'Gemini CLI',
+                    providerLabel: 'Antigravity CLI',
                     startFlow: () => this.startGeminiCliConnectFlow(),
                 },
                 onConfigChange: async (updatedGeminiCliConfig: LLMProviderConfig) => {
                     await this.persistSecondaryProviderConfig(settings, 'google-gemini-cli', updatedGeminiCliConfig);
                 },
                 statusOnly: true,
-                statusHint: 'run `gemini auth` in your terminal',
+                statusHint: 'run `agy` once in your terminal to sign in (no `agy auth` command)',
             };
         }
 
@@ -627,7 +767,7 @@ export class ProvidersTab {
             config: { ...providerConfig },
             oauthConfig: displayConfig.oauthConfig,
             secondaryOAuthProvider,
-            oauthOnly: providerId === 'github-copilot',
+            oauthOnly: providerId === 'github-copilot' || providerId === 'openai-codex',
             onSave: async (updatedConfig: LLMProviderConfig) => {
                 await this.persistProviderConfig(settings, providerId, updatedConfig, displayConfig.name);
             }

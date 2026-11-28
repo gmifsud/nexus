@@ -1,3 +1,4 @@
+import { normalizeWorkflowAttachments, WORKFLOW_ATTACHMENT_SCHEMA } from '../../../../services/workflows/workflowAttachments';
 /**
  * Location: /src/agents/memoryManager/modes/workspaces/UpdateWorkspaceMode.ts
  * Purpose: Update existing workspace properties and context
@@ -15,6 +16,7 @@ import { labelWithId, verbs } from '../../../utils/toolStatusLabels';
 import type { ToolStatusTense } from '../../../interfaces/ITool';
 import { createServiceIntegration } from '../../services/ValidationService';
 import { createErrorMessage } from '../../../../utils/errorUtils';
+import { tryResolveVaultPath } from '../../../../core/vaultPath';
 import { CommonResult, CommonParameters } from '../../../../types/mcp/AgentTypes';
 import type { IndividualWorkspace } from '../../../../types/storage/StorageTypes';
 import type { WorkspaceWorkflow } from '../../../../database/types/workspace/WorkspaceTypes';
@@ -74,6 +76,7 @@ export class UpdateWorkspaceTool extends BaseTool<UpdateWorkspaceParameters, Upd
 
     async execute(params: UpdateWorkspaceParameters): Promise<UpdateWorkspaceResult> {
         try {
+            if (params.workflows !== undefined) params.workflows = normalizeWorkflowAttachments(params.workflows);
             // Get workspace service
             const serviceResult = await this.serviceIntegration.getWorkspaceService();
             if (!serviceResult.success || !serviceResult.service) {
@@ -121,6 +124,17 @@ export class UpdateWorkspaceTool extends BaseTool<UpdateWorkspaceParameters, Upd
                 workspaceCopy.description = params.description;
             }
             if (params.rootFolder !== undefined) {
+                // Confine the workspace root to the vault (reject traversal/absolute
+                // paths). The root sentinels "/", "." and "" legitimately mean the
+                // vault root, so they are preserved as-is; everything else is confined.
+                const rootTrimmed = params.rootFolder.trim();
+                if (rootTrimmed !== '' && rootTrimmed !== '/' && rootTrimmed !== '.') {
+                    const resolvedRoot = tryResolveVaultPath(params.rootFolder);
+                    if (!resolvedRoot.ok) {
+                        return this.prepareResult(false, undefined, resolvedRoot.error);
+                    }
+                    params.rootFolder = resolvedRoot.path;
+                }
                 // Ensure folder exists
                 try {
                     const folder = this.app.vault.getAbstractFileByPath(params.rootFolder);
@@ -227,6 +241,7 @@ export class UpdateWorkspaceTool extends BaseTool<UpdateWorkspaceParameters, Upd
                             steps: { type: 'string' },
                             promptId: { type: 'string', description: 'Optional custom prompt ID bound to this workflow.' },
                             promptName: { type: 'string', description: 'Optional cached prompt name for display.' },
+                            ...WORKFLOW_ATTACHMENT_SCHEMA,
                             schedule: {
                                 type: 'object',
                                 description: 'Optional workflow schedule.',

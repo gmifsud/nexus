@@ -110,8 +110,13 @@ export class SyncCoordinator {
 
   /** Guards against overlapping sync() calls. */
   private syncing = false;
-  /** Set when a sync() call arrives while another is in-flight. */
-  private syncQueued = false;
+  /**
+   * The follow-up run owed to callers that arrived while a sync was in flight.
+   * They all wait on it, so a caller's `await sync()` means its changes are in
+   * the cache — the "Refresh synced data" command clears the query cache right
+   * after that await, and an early return used to let it clear too soon.
+   */
+  private queuedSync: { promise: Promise<SyncResult>; resolve: (result: SyncResult) => void } | null = null;
 
   constructor(jsonlWriter: IJSONLWriter, sqliteCache: ISQLiteCacheManager) {
     this.jsonlWriter = jsonlWriter;
@@ -166,8 +171,12 @@ export class SyncCoordinator {
    */
   async sync(options: SyncOptions = {}): Promise<SyncResult> {
     if (this.syncing) {
-      this.syncQueued = true;
-      return this.createResult(true, 0, 0, [], Date.now(), []);
+      if (!this.queuedSync) {
+        let resolve!: (result: SyncResult) => void;
+        const promise = new Promise<SyncResult>(r => { resolve = r; });
+        this.queuedSync = { promise, resolve };
+      }
+      return this.queuedSync.promise;
     }
 
     this.syncing = true;
@@ -175,12 +184,18 @@ export class SyncCoordinator {
       return await this.syncInner(options);
     } finally {
       this.syncing = false;
-      if (this.syncQueued) {
-        this.syncQueued = false;
-        // Re-run to pick up changes that landed during the previous sync.
-        // Don't await — callers of the queued sync already got their
-        // early-return result above.
-        void this.sync(options);
+      const queued = this.queuedSync;
+      if (queued) {
+        this.queuedSync = null;
+        // Re-run to pick up changes that landed during the previous sync, and
+        // settle every caller that queued behind it with that run's result.
+        // Not awaited here: this run's own caller should not wait for it.
+        void this.sync(options).then(
+          queued.resolve,
+          (error: unknown) => queued.resolve(
+            this.createResult(false, 0, 0, [`Sync failed: ${String(error)}`], Date.now(), [])
+          )
+        );
       }
     }
   }
@@ -256,7 +271,19 @@ export class SyncCoordinator {
    * Full rebuild of SQLite from JSONL files.
    *
    * NOTE: Uses smaller batch size (25) to avoid OOM errors with sql.js asm.js version.
-   * Saves after each file to prevent memory accumulation.
+   * Saves once after replay and FTS rebuild so cold-start cache rebuilds do not
+   * repeatedly export and rewrite the full SQLite blob.
+   *
+   * Error handling distinguishes two error classes so a single bad input file
+   * never permanently breaks cold-start:
+   * - Per-file / per-event errors (a malformed JSONL file, an event an applier
+   *   rejects) are RECOVERABLE: the offending file is skipped, accumulated in
+   *   `errors` as a warning, and the rebuild continues. It indexes the good
+   *   cache, updates sync state and attempts to save the result.
+   * - Errors clearing, indexing or updating rebuild state fail the rebuild
+   *   before the final save.
+   * - A failed final save leaves the rebuilt cache usable in memory and dirty
+   *   for auto-save to retry. The caller still receives the warning.
    */
   async fullRebuild(options: SyncOptions = {}): Promise<SyncResult> {
     const startTime = Date.now();
@@ -285,24 +312,38 @@ export class SyncCoordinator {
       eventsApplied += taskResult.applied;
       filesProcessed.push(...taskResult.files);
 
-      // Rebuild FTS and save
+      // Surface skipped files so a persistent bad input file is visible in the
+      // console, but do NOT abort: per-file errors are recoverable. Aborting
+      // here (the previous behavior) discarded the entire good rebuild and never
+      // saved, so cold-start re-ran fullRebuild on every launch — a permanent
+      // loop on a single malformed file.
+      if (errors.length > 0) {
+        console.warn(
+          `[SyncCoordinator] Full rebuild skipped ${errors.length} file(s)/event(s); ` +
+          `continuing with the good cache: ${errors.join('; ')}`
+        );
+      }
+
+      // Finish updating the derived cache before attempting to persist it.
       options.onProgress?.('Rebuilding search indexes', 0, 1);
       await this.sqliteCache.rebuildFTSIndexes();
       await this.sqliteCache.updateSyncState(this.deviceId, Date.now(), {});
-      await this.sqliteCache.save();
+      try {
+        await this.sqliteCache.save();
+      } catch (error) {
+        const warning = `Could not save the rebuilt cache; continuing with it in memory: ${String(error)}`;
+        errors.push(warning);
+        console.error(`[SyncCoordinator] ${warning}`);
+      }
 
       options.onProgress?.('Complete', 1, 1);
 
-      return this.createResult(errors.length === 0, eventsApplied, 0, errors, startTime, filesProcessed);
+      // The cache is queryable even if warnings were recorded during the replay or save.
+      return this.createResult(true, eventsApplied, 0, errors, startTime, filesProcessed);
     } catch (error) {
+      // Fatal: the rebuild engine failed. Do not save — never persist a
+      // half-built index. success: false makes callers surface the failure.
       console.error('[SyncCoordinator] Full rebuild failed:', error);
-      // Still save sync state so we don't rebuild again on next restart
-      try {
-        await this.sqliteCache.updateSyncState(this.deviceId, Date.now(), {});
-        await this.sqliteCache.save();
-      } catch (saveError) {
-        console.error('[SyncCoordinator] Failed to save sync state:', saveError);
-      }
       return this.createResult(false, eventsApplied, 0, [...errors, `Rebuild failed: ${String(error)}`], startTime, filesProcessed);
     }
   }
@@ -444,7 +485,8 @@ export class SyncCoordinator {
 
         // Skip orphaned JSONLs that lack a workspace_created event (legacy files)
         const hasWorkspaceCreated = events.some(e => e.type === 'workspace_created');
-        if (!hasWorkspaceCreated && events.length > 0) {
+        const hasOperationReceipt = events.some(e => e.type.startsWith('tool_operation_'));
+        if (!hasWorkspaceCreated && !hasOperationReceipt && events.length > 0) {
           continue;
         }
 
@@ -457,7 +499,7 @@ export class SyncCoordinator {
           },
           {
             batchSize: Math.min(batchSize, 10),
-            delayBetweenBatches: 10,
+            yieldBetweenBatches: true,
             onProgress: (completed, total) => {
               options.onProgress?.('Processing workspace events', completed, total);
             }
@@ -472,8 +514,6 @@ export class SyncCoordinator {
         files.push(file);
         options.onProgress?.('Processing workspaces', i + 1, workspaceFiles.length);
 
-        // Save after each file to prevent memory accumulation (OOM prevention)
-        await this.sqliteCache.save();
       } catch (e) {
         errors.push(`Failed to process ${file}: ${String(e)}`);
       }
@@ -521,8 +561,6 @@ export class SyncCoordinator {
         files.push(file);
         options.onProgress?.('Processing conversations', i + 1, conversationFiles.length);
 
-        // Save after each file to prevent memory accumulation (OOM prevention)
-        await this.sqliteCache.save();
       } catch (e) {
         errors.push(`Failed to process ${file}: ${String(e)}`);
       }
@@ -621,8 +659,6 @@ export class SyncCoordinator {
         files.push(file);
         options.onProgress?.('Processing tasks', i + 1, taskFiles.length);
 
-        // Save after each file to prevent memory accumulation (OOM prevention)
-        await this.sqliteCache.save();
       } catch (e) {
         errors.push(`Failed to process ${file}: ${String(e)}`);
       }

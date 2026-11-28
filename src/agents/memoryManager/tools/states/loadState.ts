@@ -44,6 +44,7 @@ interface LoadedStateContext {
 interface LoadedStateResult {
     loadedState: WorkspaceState;
     relatedTraces: WorkspaceMemoryTrace[];
+    currentTags?: string[];
 }
 
 interface RestoredStateResult {
@@ -178,10 +179,8 @@ export class LoadStateTool extends BaseTool<LoadStateParams, StateResult> {
      */
     private async loadStateData(workspaceId: string, stateName: string, memoryService: MemoryService): Promise<{success: boolean; error?: string; data?: LoadedStateResult}> {
         try {
-            const statesResult = await memoryService.getStates(workspaceId, undefined, { pageSize: 100 });
-            const matchingState = statesResult.items.find(state =>
-                state.id === stateName || state.name?.toLowerCase() === stateName.toLowerCase()
-            );
+            // Resolve in SQL: a pageSize scan could not see past its own page.
+            const matchingState = await memoryService.findState(workspaceId, stateName, { caseSensitiveName: false });
             if (!matchingState?.sessionId) {
                 return { success: false, error: `State "${stateName}" not found. Use listStates to see available states.` };
             }
@@ -208,7 +207,9 @@ export class LoadStateTool extends BaseTool<LoadStateParams, StateResult> {
                 success: true,
                 data: {
                     loadedState,
-                    relatedTraces: relatedTraces || []
+                    relatedTraces: relatedTraces || [],
+                    // getState returns the stored snapshot and drops mutable top-level metadata.
+                    currentTags: matchingState.tags
                 }
             };
 
@@ -309,7 +310,7 @@ export class LoadStateTool extends BaseTool<LoadStateParams, StateResult> {
             activeFiles: stateContext.activeFiles || [],
             nextSteps: stateContext.nextSteps || [],
             description: loadedState.description,
-            tags: loadedState.state?.metadata?.tags || []
+            tags: stateData.currentTags ?? loadedState.state?.metadata?.tags ?? []
         };
 
         return this.prepareResult(

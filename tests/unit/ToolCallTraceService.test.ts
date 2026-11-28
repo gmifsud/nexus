@@ -206,6 +206,47 @@ describe('ToolCallTraceService', () => {
     expect(JSON.stringify(trace.metadata)).not.toContain(largeResult);
   });
 
+  it('stores memory and goal once, under context, and keeps arguments that differ from it', async () => {
+    const memoryService = {
+      recordActivityTrace: jest.fn().mockResolvedValue('trace-1')
+    };
+    const service = new ToolCallTraceService(
+      memoryService as never,
+      { getWorkspaceContext: jest.fn().mockReturnValue(null), setWorkspaceContext: jest.fn() } as never,
+      { getWorkspaceByNameOrId: jest.fn().mockResolvedValue({ id: 'workspace-uuid', name: 'Workspace Name' }) } as never,
+      {} as never
+    );
+
+    await service.captureToolCall(
+      'toolManager_useTools',
+      {
+        workspaceId: 'Workspace Name',
+        sessionId: 'session-1',
+        memory: 'Writing the weekly summary.',
+        goal: 'Save it under Reports.',
+        constraints: 'No deletions.',
+        tool: 'content write --path "Reports/W42.md" --content "Hello"'
+      },
+      { success: true },
+      true,
+      5
+    );
+
+    const metadata = memoryService.recordActivityTrace.mock.calls[0][0].metadata;
+    expect(metadata.context).toEqual(expect.objectContaining({
+      workspaceId: 'workspace-uuid',
+      sessionId: 'session-1',
+      memory: 'Writing the weekly summary.',
+      goal: 'Save it under Reports.',
+      constraints: 'No deletions.'
+    }));
+    // Identical to context: dropped. The workspace *name* differs from the resolved id: kept.
+    expect(metadata.input.arguments).toEqual({
+      workspaceId: 'Workspace Name',
+      tool: 'content write --path "Reports/W42.md" --content "Hello"'
+    });
+  });
+
   it('records compact canonical useTools batch results for search expansion', async () => {
     const memoryService = {
       recordActivityTrace: jest.fn().mockResolvedValue('trace-1')
@@ -277,5 +318,219 @@ describe('ToolCallTraceService', () => {
     });
     expect(trace.metadata.legacy).toBeUndefined();
     expect(JSON.stringify(trace.metadata)).not.toContain(bulkyResult);
+  });
+
+  describe('retrieval-feedback capture (Phase 0)', () => {
+    function makeService() {
+      const memoryService = {
+        recordActivityTrace: jest.fn().mockResolvedValue('trace-1')
+      };
+      const sessionContextManager = {
+        getWorkspaceContext: jest.fn().mockReturnValue(null),
+        setWorkspaceContext: jest.fn()
+      };
+      const workspaceService = {
+        getWorkspaceByNameOrId: jest.fn().mockResolvedValue({ id: 'workspace-uuid', name: 'Workspace Name' })
+      };
+      const service = new ToolCallTraceService(
+        memoryService as never,
+        sessionContextManager as never,
+        workspaceService as never,
+        {} as never
+      );
+      return { service, memoryService };
+    }
+
+    const recorded = (memoryService: { recordActivityTrace: jest.Mock }) =>
+      memoryService.recordActivityTrace.mock.calls[0][0];
+
+    it('captures returned note candidates for a direct semantic searchContent call', async () => {
+      const { service, memoryService } = makeService();
+
+      await service.captureToolCall(
+        'searchManager_content',
+        { workspaceId: 'Workspace Name', sessionId: 'session-1', query: 'graph theory', semantic: true },
+        { success: true, results: [{ filePath: 'Notes/A.md' }, { filePath: 'Notes/B.md' }] },
+        true,
+        12
+      );
+
+      const retrieval = recorded(memoryService).metadata.outcome.retrieval;
+      expect(retrieval.candidates).toEqual([{ path: 'Notes/A.md' }, { path: 'Notes/B.md' }]);
+      expect(typeof retrieval.groupId).toBe('string');
+      expect(retrieval.groupId.length).toBeGreaterThan(0);
+    });
+
+    it('captures memory-surface candidates by id and preserves an exposed score', async () => {
+      const { service, memoryService } = makeService();
+
+      await service.captureToolCall(
+        'searchManager_memory',
+        { workspaceId: 'Workspace Name', sessionId: 'session-1', query: 'last sprint' },
+        { success: true, results: [{ id: 'trace-9', similarity: 0.82 }, { id: 'state-3' }] },
+        true,
+        12
+      );
+
+      const retrieval = recorded(memoryService).metadata.outcome.retrieval;
+      expect(retrieval.candidates).toEqual([{ path: 'trace-9', score: 0.82 }, { path: 'state-3' }]);
+    });
+
+    it('captures candidates per search sub-result inside a useTools batch', async () => {
+      const { service, memoryService } = makeService();
+
+      await service.captureToolCall(
+        'toolManager_useTools',
+        { workspaceId: 'Workspace Name', sessionId: 'session-1', tool: 'search content "graph theory"' },
+        {
+          success: true,
+          data: {
+            results: [
+              {
+                agent: 'searchManager',
+                tool: 'content',
+                success: true,
+                results: [{ filePath: 'Notes/A.md' }, { filePath: 'Notes/B.md' }]
+              }
+            ]
+          }
+        },
+        true,
+        12
+      );
+
+      const [batchResult] = recorded(memoryService).metadata.batch.results;
+      expect(batchResult.candidates).toEqual([{ path: 'Notes/A.md' }, { path: 'Notes/B.md' }]);
+      expect(typeof batchResult.groupId).toBe('string');
+    });
+
+    it('caps the candidate list to bound trace size', async () => {
+      const { service, memoryService } = makeService();
+      const results = Array.from({ length: 40 }, (_, i) => ({ filePath: `Notes/${i}.md` }));
+
+      await service.captureToolCall(
+        'searchManager_content',
+        { workspaceId: 'Workspace Name', sessionId: 'session-1', query: 'x', semantic: true },
+        { success: true, results },
+        true,
+        12
+      );
+
+      expect(recorded(memoryService).metadata.outcome.retrieval.candidates).toHaveLength(25);
+    });
+
+    it('does NOT attach retrieval for a failed search', async () => {
+      const { service, memoryService } = makeService();
+
+      await service.captureToolCall(
+        'searchManager_content',
+        { workspaceId: 'Workspace Name', sessionId: 'session-1', query: 'x', semantic: true },
+        { success: false, error: 'boom' },
+        false,
+        12
+      );
+
+      expect(recorded(memoryService).metadata.outcome.retrieval).toBeUndefined();
+    });
+
+    it('does NOT attach retrieval for a non-retrieval tool (read)', async () => {
+      const { service, memoryService } = makeService();
+
+      await service.captureToolCall(
+        'contentManager_read',
+        { workspaceId: 'Workspace Name', sessionId: 'session-1', filePath: 'Notes/A.md' },
+        { success: true, content: 'hello', filePath: 'Notes/A.md', results: [{ filePath: 'Notes/A.md' }] },
+        true,
+        12
+      );
+
+      expect(recorded(memoryService).metadata.outcome.retrieval).toBeUndefined();
+    });
+  });
+});
+
+/**
+ * Traces must never be filed under an identifier that does not resolve.
+ *
+ * The workspace id is used as an event-store key, so writing to one that
+ * does not exist CREATES it: observed live as Nexus/data/workspaces/
+ * ws_--workspace/ and ws_Blog Testing/. The latter came from a near-miss —
+ * the handle is the name the caller REQUESTED, and getWorkspaceByNameOrId is
+ * exact-match, so every guessed name minted its own phantom directory.
+ */
+describe('ToolCallTraceService — unresolvable workspace handles', () => {
+  function build(options: {
+    lookup: jest.Mock;
+    context?: { workspaceId: string } | null;
+  }) {
+    const memoryService = { recordActivityTrace: jest.fn().mockResolvedValue('trace-1') };
+    const sessionContextManager = {
+      getWorkspaceContext: jest.fn().mockReturnValue(options.context ?? null),
+      setWorkspaceContext: jest.fn()
+    };
+    const workspaceService = { getWorkspaceByNameOrId: options.lookup };
+    const service = new ToolCallTraceService(
+      memoryService as never,
+      sessionContextManager as never,
+      workspaceService as never,
+      {} as never
+    );
+    return { service, memoryService };
+  }
+
+  const call = (service: ToolCallTraceService, tool: string) =>
+    service.captureToolCall(
+      'toolManager_useTools',
+      {
+        workspaceId: 'default',
+        sessionId: 'session-1',
+        memory: 'm',
+        goal: 'g',
+        tool
+      },
+      { success: true },
+      true,
+      5
+    );
+
+  it('does not file a trace under a near-miss name that resolves to nothing', async () => {
+    const { service, memoryService } = build({
+      lookup: jest.fn().mockResolvedValue(null)
+    });
+
+    await call(service, 'memory load-workspace --workspace "Blog Testing"');
+
+    expect(memoryService.recordActivityTrace).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: 'default' })
+    );
+    const recorded = memoryService.recordActivityTrace.mock.calls[0][0];
+    expect(recorded.workspaceId).not.toBe('Blog Testing');
+  });
+
+  it('falls back to the session workspace when it resolves', async () => {
+    const { service, memoryService } = build({
+      lookup: jest.fn().mockImplementation((id: string) =>
+        Promise.resolve(id === 'ctx-uuid' ? { id: 'ctx-uuid', name: 'Ctx' } : null)
+      ),
+      context: { workspaceId: 'ctx-uuid' }
+    });
+
+    await call(service, 'memory load-workspace --workspace "Invented Name"');
+
+    expect(memoryService.recordActivityTrace).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: 'ctx-uuid' })
+    );
+  });
+
+  it('falls back to default when the lookup throws', async () => {
+    const { service, memoryService } = build({
+      lookup: jest.fn().mockRejectedValue(new Error('cache cold'))
+    });
+
+    await call(service, 'memory load-workspace --workspace "Anything"');
+
+    expect(memoryService.recordActivityTrace).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: 'default' })
+    );
   });
 });

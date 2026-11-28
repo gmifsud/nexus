@@ -56,6 +56,8 @@
  * ============================================================================
  */
 
+import { deriveStateMetadataFromJson, resolveStateDescription } from '../utils/stateContent';
+
 /**
  * Minimal interface for SQLite database operations needed by SchemaMigrator.
  * Works with both sql.js and @dao-xyz/sqlite3-vec WASM databases.
@@ -73,7 +75,7 @@ export interface MigratableDatabase {
 // Alias for backward compatibility
 type Database = MigratableDatabase;
 
-export const CURRENT_SCHEMA_VERSION = 13;
+export const CURRENT_SCHEMA_VERSION = 18;
 
 export interface Migration {
   version: number;
@@ -82,6 +84,19 @@ export interface Migration {
   sql: string[];
   /** Optional JavaScript migration function for logic that cannot be expressed in SQL alone (e.g., JSON parsing). */
   migrationFn?: (db: MigratableDatabase) => void;
+  /**
+   * Set this only when existing rows cannot be made correct in place and the
+   * cache must be replayed from JSONL to fix them.
+   *
+   * It is deliberately per-migration rather than "any migration ran": a full
+   * rebuild re-reads every JSONL file in the vault and reindexes FTS, with the
+   * chat, task and notes surfaces in a loading state until it finishes. Most
+   * migrations do not need it -- additive DDL whose NULL column already reads
+   * correctly (v17), or a `migrationFn` that backfills in place (v9, v13, v16).
+   * Paying that cost on every plugin update that happens to carry a migration
+   * would be a sledgehammer.
+   */
+  requiresRebuild?: boolean;
 }
 
 interface LegacyConversationMetadata {
@@ -230,6 +245,7 @@ export const MIGRATIONS: Migration[] = [
       const rows = db.exec('SELECT id, metadataJson FROM conversations WHERE metadataJson IS NOT NULL');
       if (rows.length === 0) return;
 
+      let skipped = 0;
       for (const row of rows[0].values) {
         const id = row[0] as string;
         const metadataJson = row[1] as string;
@@ -256,7 +272,7 @@ export const MIGRATIONS: Migration[] = [
             sessionId = metadata.sessionId;
           }
         } catch {
-          // Skip conversations with unparseable metadataJson
+          skipped++;
           continue;
         }
 
@@ -266,6 +282,10 @@ export const MIGRATIONS: Migration[] = [
             [workspaceId, sessionId, id]
           );
         }
+      }
+
+      if (skipped > 0) {
+        console.warn(`[SchemaMigrator] workspaceId/sessionId backfill: skipped ${skipped} conversation(s) with unparseable metadataJson`);
       }
     },
   },
@@ -371,6 +391,7 @@ export const MIGRATIONS: Migration[] = [
       const rows = db.exec('SELECT id, metadataJson FROM conversations WHERE metadataJson IS NOT NULL');
       if (rows.length === 0) return;
 
+      let skipped = 0;
       for (const row of rows[0].values) {
         const id = row[0] as string;
         const metadataJson = row[1] as string;
@@ -389,8 +410,12 @@ export const MIGRATIONS: Migration[] = [
             );
           }
         } catch {
-          // Ignore unparseable metadata rows.
+          skipped++;
         }
+      }
+
+      if (skipped > 0) {
+        console.warn(`[SchemaMigrator] workflow metadata backfill: skipped ${skipped} conversation(s) with unparseable metadataJson`);
       }
     }
   },
@@ -454,6 +479,182 @@ export const MIGRATIONS: Migration[] = [
       )`,
       'CREATE INDEX IF NOT EXISTS idx_skills_name ON skills(name)'
     ]
+  },
+
+  // Version 13 -> 14: Add the notes query index (`notes` + `note_properties`).
+  // These two tables already existed at runtime — NotesIndexService.ensureSchema()
+  // issued this DDL at startup — but they were absent from SCHEMA_SQL, so every
+  // freshly created database lacked them. "Nexus: Rebuild cache" closes the
+  // connection, deletes the cache blob and reopens from SCHEMA_SQL alone, which
+  // dropped both tables while the still-subscribed NotesIndexBuilder kept writing
+  // to them: `SQLite3Error: no such table: notes` on every subsequent note
+  // create/edit/rename/delete, for the rest of the session. Owning the tables in
+  // the schema makes every database-creating path produce them.
+  // See docs/plans/notes-query-index-plan.md §5 / §6.
+  {
+    version: 14,
+    description: 'Add notes + note_properties tables (notes query index) to the owned schema',
+    sql: [
+      `CREATE TABLE IF NOT EXISTS notes (
+        id INTEGER PRIMARY KEY,
+        path TEXT NOT NULL UNIQUE,
+        basename TEXT NOT NULL,
+        folder TEXT NOT NULL,
+        ext TEXT NOT NULL,
+        title TEXT,
+        ctime INTEGER NOT NULL,
+        mtime INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        tags_json TEXT,
+        links_json TEXT,
+        frontmatter_json TEXT,
+        content_hash TEXT NOT NULL
+      )`,
+      'CREATE INDEX IF NOT EXISTS idx_notes_folder ON notes(folder)',
+      'CREATE INDEX IF NOT EXISTS idx_notes_mtime ON notes(mtime)',
+      `CREATE TABLE IF NOT EXISTS note_properties (
+        note_id INTEGER NOT NULL REFERENCES notes(id),
+        key TEXT NOT NULL,
+        key_raw TEXT NOT NULL,
+        value_text TEXT,
+        value_num REAL,
+        value_type TEXT NOT NULL,
+        position INTEGER
+      )`,
+      'CREATE INDEX IF NOT EXISTS idx_np_key_text ON note_properties(key, value_text)',
+      'CREATE INDEX IF NOT EXISTS idx_np_key_num ON note_properties(key, value_num)',
+      'CREATE INDEX IF NOT EXISTS idx_np_note ON note_properties(note_id)'
+    ]
+  },
+
+  // Version 14 -> 15: Durable operation receipts. JSONL workspace events are
+  // authoritative; this table is the query/replay cache rebuilt from them.
+  {
+    version: 15,
+    description: 'Add durable tool operation receipts for duplicate suppression',
+    sql: [
+      `CREATE TABLE IF NOT EXISTS tool_operation_receipts (
+        operationId TEXT PRIMARY KEY,
+        signature TEXT NOT NULL,
+        status TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        workspaceId TEXT NOT NULL,
+        sessionId TEXT NOT NULL,
+        conversationId TEXT,
+        messageId TEXT,
+        turnId TEXT,
+        replayPolicy TEXT NOT NULL,
+        replayable INTEGER NOT NULL DEFAULT 0,
+        commandSummary TEXT NOT NULL,
+        resultJson TEXT,
+        resultTruncated INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        startedAt INTEGER NOT NULL,
+        completedAt INTEGER,
+        updatedAt INTEGER NOT NULL
+      )`,
+      'CREATE INDEX IF NOT EXISTS idx_tool_operation_workspace ON tool_operation_receipts(workspaceId)',
+      'CREATE INDEX IF NOT EXISTS idx_tool_operation_status ON tool_operation_receipts(status)',
+      'CREATE INDEX IF NOT EXISTS idx_tool_operation_workspace_status ON tool_operation_receipts(workspaceId, status)'
+    ]
+  },
+
+  // Version 15 -> 16: Denormalize the state archive flag (issue #219).
+  //
+  // `state.metadata.isArchived` lived only inside the snapshot content in the
+  // JSONL event store, so `MemoryService.getStates` called `adapter.getState`
+  // for EVERY row just to learn whether it was archived. Each of those reads
+  // parses the whole workspace event stream, making a cold `listStates`
+  // quadratic in the number of states (measured: 200 states -> 200 reads,
+  // 180k events parsed, ~500 ms).
+  //
+  // The column is deliberately NULLABLE WITH NO DEFAULT: NULL means "unknown,
+  // ask the content". A `DEFAULT 0` would silently claim every pre-existing
+  // archived state is visible again — exactly the archive-visibility bug #218
+  // fixed. Rows are filled in three ways:
+  //   1. here, for rows whose `stateJson` the applier already cached;
+  //   2. `StateRepository.backfillDerivedStateMetadata()` at the first init
+  //      after this migration, which reads each workspace JSONL ONCE (not
+  //      once per state) and folds it — the upgrade cost is O(workspaces);
+  //   3. lazily by `MemoryService.getStates`, which still reads content for
+  //      any row that is still NULL.
+  //
+  // `description` is backfilled alongside it from `context.activeTask`: once
+  // the archive flag no longer forces a content read, that fallback is the
+  // only thing keeping `listStates` from reporting "No description" for every
+  // state the createState tool ever wrote (it supplies no explicit
+  // description). Both writers of this table derive it identically via
+  // src/database/utils/stateContent.ts.
+  {
+    version: 16,
+    description: 'Add isArchived column to states table so getStates filters without reading JSONL content',
+    sql: [
+      'ALTER TABLE states ADD COLUMN isArchived INTEGER',
+      'CREATE INDEX IF NOT EXISTS idx_states_archived ON states(isArchived)'
+    ],
+    migrationFn: (db: MigratableDatabase): void => {
+      // Only rows the event applier populated carry stateJson; rows written
+      // live by StateRepository have it NULL and are left unknown for the
+      // JSONL-backed backfill described above.
+      const rows = db.exec(
+        'SELECT id, description, stateJson FROM states WHERE stateJson IS NOT NULL AND isArchived IS NULL'
+      );
+      if (rows.length === 0) return;
+
+      let skipped = 0;
+      for (const row of rows[0].values) {
+        const id = row[0] as string;
+        const description = (row[1] ?? null) as string | null;
+        const stateJson = row[2] as string;
+
+        const derived = deriveStateMetadataFromJson(stateJson);
+        if (!derived) {
+          skipped++;
+          continue;
+        }
+
+        db.run(
+          'UPDATE states SET isArchived = ?, description = ? WHERE id = ?',
+          [derived.isArchived ? 1 : 0, resolveStateDescription(description, derived), id]
+        );
+      }
+
+      if (skipped > 0) {
+        console.warn(`[SchemaMigrator] state archive backfill: skipped ${skipped} state(s) with unparseable stateJson`);
+      }
+    }
+  },
+
+  // A reasoning model interleaves thinking with text: think, write, call a
+  // tool, think again, write again. `reasoningContent` keeps only the
+  // concatenation, which is enough to show the thinking but not to place it,
+  // so a reloaded conversation collapsed every run into one block above the
+  // whole answer. This column stores those runs with the content offset each
+  // one opened at.
+  //
+  // No backfill is possible or needed: the offsets exist only in the live
+  // stream, and a row with NULL here renders exactly as it does today, from
+  // the flat `reasoningContent`. Nullable with no default for that reason.
+  {
+    version: 17,
+    description: 'Add reasoningSegmentsJson to messages so interleaved thinking survives a reload',
+    sql: [
+      'ALTER TABLE messages ADD COLUMN reasoningSegmentsJson TEXT'
+    ],
+    // NULL already renders correctly (falls back to flat reasoningContent), and
+    // the offsets exist only in the live stream, so a replay would restore
+    // nothing a NULL does not already say.
+    requiresRebuild: false
+  },
+  {
+    version: 18,
+    description: 'Add metadataJson to messages so durable result identity survives reload and replay',
+    sql: [
+      'ALTER TABLE messages ADD COLUMN metadataJson TEXT'
+    ],
+    // Older message events did not record metadata, so a replay cannot recover
+    // it. Existing rows remain NULL; new events populate this additive column.
+    requiresRebuild: false
   },
 ];
 
@@ -533,14 +734,16 @@ export class SchemaMigrator {
    * Run all pending migrations
    * Returns migration result including whether a rebuild is needed
    *
-   * NOTE: When migrations are applied, the SQLite cache should be rebuilt from JSONL
-   * because the existing data doesn't have the new columns populated correctly.
+   * `needsRebuild` reports whether any migration that actually ran declared
+   * `requiresRebuild` -- i.e. whether existing rows are wrong in a way only a
+   * JSONL replay can fix. It is not "a migration ran": see the field's comment
+   * on the Migration interface for why that distinction matters.
    */
   migrate(): Promise<{
     applied: number;
     fromVersion: number;
     toVersion: number;
-    needsRebuild: boolean;  // True if migrations were applied and data should be rebuilt from JSONL
+    needsRebuild: boolean;  // True if an applied migration declared requiresRebuild
   }> {
     const currentVersion = this.getCurrentVersion();
     const targetVersion = CURRENT_SCHEMA_VERSION;
@@ -561,6 +764,7 @@ export class SchemaMigrator {
     }
 
     let appliedCount = 0;
+    let needsRebuild = false;
 
     for (const migration of pendingMigrations) {
       try {
@@ -585,6 +789,7 @@ export class SchemaMigrator {
 
         this.setVersion(migration.version);
         appliedCount++;
+        needsRebuild = needsRebuild || migration.requiresRebuild === true;
       } catch (error) {
         console.error(`[SchemaMigrator] Migration v${migration.version} failed:`, error);
         throw error;
@@ -595,7 +800,7 @@ export class SchemaMigrator {
       applied: appliedCount,
       fromVersion: currentVersion,
       toVersion: targetVersion,
-      needsRebuild: false
+      needsRebuild
     });
   }
 

@@ -6,6 +6,7 @@ import { BRAND_NAME } from './constants/branding';
 import { supportsMCPBridge } from './utils/platform';
 import { WasmEnsurer } from './utils/WasmEnsurer';
 import type { PluginServices } from './types/plugin/PluginTypes';
+import type { RouterState } from './settings/SettingsRouter';
 
 // MCPConnector type for desktop-only dynamic import
 type MCPConnectorType = import('./connector').MCPConnector;
@@ -15,6 +16,9 @@ export default class NexusPlugin extends Plugin {
     private connector!: MCPConnectorType;
     private serviceManager!: ServiceManager;
     private lifecycleManager!: PluginLifecycleManager;
+    private unloading = false;
+    private syncedSettingsNeedReload = false;
+    private settingsSyncAbort = new AbortController();
 
     /**
      * Get a service asynchronously
@@ -58,7 +62,38 @@ export default class NexusPlugin extends Plugin {
     }
 
     onload(): void {
+        this.unloading = false;
+        this.syncedSettingsNeedReload = false;
+        this.settingsSyncAbort = new AbortController();
         void this.loadPlugin();
+    }
+
+    /** Adopt synced settings without discarding edits still being made locally. */
+    async onExternalSettingsChange(): Promise<void> {
+        if (this.unloading || !this.settings) return;
+        try {
+            const needsReload = await this.settings.reconcileExternalSettings(this.settingsSyncAbort.signal);
+            if (this.unloading) return;
+            // Semantic search is applied live rather than by reload. The call is
+            // idempotent, so it also catches a value adopted by an earlier read
+            // (the workflow scheduler reconciles synced settings too).
+            if (this.lifecycleManager) {
+                try {
+                    await this.lifecycleManager.setEmbeddingsEnabled(this.settings.settings.enableEmbeddings ?? true);
+                } catch (error) {
+                    // The settings were adopted; only starting or stopping the index failed.
+                    console.error(`[${BRAND_NAME}] Could not apply the synced semantic search setting:`, error);
+                }
+            }
+            if (needsReload && !this.unloading && !this.syncedSettingsNeedReload) {
+                this.syncedSettingsNeedReload = true;
+                new Notice(`${BRAND_NAME}: Settings changed on another device. Reload Nexus to apply changes outside AI providers.`);
+            }
+        } catch (error) {
+            if (this.unloading) return;
+            console.error(`[${BRAND_NAME}] Failed to reconcile synced settings:`, error);
+            new Notice(`${BRAND_NAME}: Could not load synced settings. Local edits have been kept.`);
+        }
     }
 
     private async loadPlugin(): Promise<void> {
@@ -120,6 +155,7 @@ export default class NexusPlugin extends Plugin {
 
             this.lifecycleManager = new PluginLifecycleManager(lifecycleConfig);
             await this.lifecycleManager.initialize();
+            this.scheduleLocalCliReconcile();
 
         } catch (error) {
             console.error(`[${BRAND_NAME}] Plugin loading failed:`, error);
@@ -128,7 +164,39 @@ export default class NexusPlugin extends Plugin {
         }
     }
 
+    /** Refresh an existing Nexus-owned CLI after a desktop plugin update. */
+    private scheduleLocalCliReconcile(): void {
+        if (!Platform.isDesktop) return;
+
+        let cancelled = false;
+        const timeoutId = window.setTimeout(() => {
+            void import('./services/cli/LocalCliInstaller')
+                .then(({ LocalCliInstaller }) => {
+                    if (!cancelled) new LocalCliInstaller().reconcile();
+                })
+                .catch((error: unknown) => {
+                    if (!cancelled) {
+                        console.error(`[${BRAND_NAME}] Failed to refresh the installed local CLI:`, error);
+                    }
+                });
+        }, 0);
+
+        this.register(() => {
+            cancelled = true;
+            window.clearTimeout(timeoutId);
+        });
+    }
+
     onunload(): void {
+        this.unloading = true;
+        this.settingsSyncAbort.abort();
+        // Free the MCP socket path here, synchronously, before anything below
+        // gets a chance to await. unloadPlugin() runs embedding shutdown, a
+        // state save and a SQLite close before it reaches the connector, which
+        // is tens of seconds — and Obsidian loads the replacement instance
+        // immediately, so by the time the old instance closed its listener it
+        // was unlinking the *new* instance's socket. See #337.
+        this.connector?.releaseIpcSocket();
         void this.unloadPlugin();
     }
 
@@ -154,6 +222,14 @@ export default class NexusPlugin extends Plugin {
         }
 
         // Service manager cleanup handled by lifecycle manager
+    }
+
+    /**
+     * Open Settings on the Nexus tab at the requested route, e.g. `{ tab: 'providers' }`.
+     * Returns false when settings cannot be opened yet.
+     */
+    public openNexusSettings(route: Partial<RouterState>): boolean {
+        return this.lifecycleManager?.openNexusSettings(route) ?? false;
     }
 
     /**

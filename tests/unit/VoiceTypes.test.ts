@@ -21,11 +21,27 @@ describe('VoiceTypes', () => {
   // ── getTranscriptionModelsForProvider ────────────────────────────────
 
   describe('getTranscriptionModelsForProvider', () => {
-    it('returns OpenAI models', () => {
+    it('returns OpenAI models, with whisper-1 first so the default keeps word timestamps', () => {
       const models = getTranscriptionModelsForProvider('openai');
-      expect(models).toHaveLength(1);
-      expect(models[0].id).toBe('whisper-1');
+      expect(models.map(m => m.id)).toEqual([
+        'whisper-1',
+        'gpt-transcribe',
+        'gpt-4o-transcribe-diarize'
+      ]);
+      expect(models[0].supportsWordTimestamps).toBe(true);
       expect(models.every(m => m.provider === 'openai')).toBe(true);
+    });
+
+    it('declares the newer OpenAI models honestly: no word timestamps, speakers only on diarize', () => {
+      expect(getTranscriptionModel('openai', 'gpt-transcribe')).toEqual(expect.objectContaining({
+        supportsWordTimestamps: false,
+        supportsPrompt: true
+      }));
+      expect(getTranscriptionModel('openai', 'gpt-4o-transcribe-diarize')).toEqual(expect.objectContaining({
+        supportsWordTimestamps: false,
+        supportsSpeakerLabels: true,
+        supportsPrompt: false
+      }));
     });
 
     it('returns Groq models', () => {
@@ -39,7 +55,7 @@ describe('VoiceTypes', () => {
     });
 
     it.each([
-      'openai', 'groq', 'mistral', 'deepgram', 'assemblyai'
+      'openai', 'groq', 'mistral', 'deepgram', 'assemblyai', 'openrouter'
     ] as TranscriptionProvider[])('returns at least one model for %s', (provider) => {
       const models = getTranscriptionModelsForProvider(provider);
       expect(models.length).toBeGreaterThanOrEqual(1);
@@ -64,10 +80,25 @@ describe('VoiceTypes', () => {
       expect(getTranscriptionModel('openai', 'nonexistent')).toBeUndefined();
     });
 
-    it('finds assemblyai universal-3-pro model', () => {
-      const model = getTranscriptionModel('assemblyai', 'universal-3-pro');
+    it('prefers AssemblyAI STT 3.7 for recorded audio and retains saved legacy choices', () => {
+      const model = getTranscriptionModel('assemblyai', 'assemblyai-stt-3-7');
       expect(model).toBeDefined();
       expect(model?.execution).toBe('speech-api-async');
+      expect(getTranscriptionModelsForProvider('assemblyai')[0].id).toBe('assemblyai-stt-3-7');
+      expect(resolveDefaultTranscriptionSelection(null, 'assemblyai').model).toBe('assemblyai-stt-3-7');
+      expect(model?.supportsWordTimestamps).toBe(true);
+      expect(model?.supportsSpeakerLabels).toBe(true);
+      expect(model?.supportsPrompt).toBe(true);
+      expect(getTranscriptionModel('assemblyai', 'universal-3-5-pro')).toBeDefined();
+      expect(getTranscriptionModel('assemblyai', 'assemblyai-stt-3-7-realtime')).toBeUndefined();
+    });
+
+    it('finds Deepgram Nova-3 through OpenRouter', () => {
+      const model = getTranscriptionModel('openrouter', 'deepgram/nova-3');
+      expect(model).toEqual(expect.objectContaining({
+        name: 'Deepgram Nova-3 via OpenRouter',
+        execution: 'speech-api-segmented'
+      }));
     });
 
     it('returns undefined for removed google model', () => {
@@ -78,14 +109,15 @@ describe('VoiceTypes', () => {
   // ── getTranscriptionProviders ───────────────────────────────────────
 
   describe('getTranscriptionProviders', () => {
-    it('returns all 5 providers', () => {
+    it('returns all 6 providers', () => {
       const providers = getTranscriptionProviders();
       expect(providers).toContain('openai');
       expect(providers).toContain('groq');
       expect(providers).toContain('mistral');
       expect(providers).toContain('deepgram');
       expect(providers).toContain('assemblyai');
-      expect(providers).toHaveLength(5);
+      expect(providers).toContain('openrouter');
+      expect(providers).toHaveLength(6);
     });
 
     it('returns no duplicates', () => {

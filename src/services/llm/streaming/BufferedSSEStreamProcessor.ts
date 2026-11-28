@@ -1,6 +1,9 @@
 import { createParser, type ParseEvent } from 'eventsource-parser';
 import { StreamChunk, ToolCall } from '../adapters/types';
 import { SSEStreamOptions } from './SSEStreamProcessor';
+import { createProviderStreamError } from './streamErrorFrames';
+import { TokenUsageExtractor } from '../utils/TokenUsageExtractor';
+import type { AnthropicThinkingBlock } from '../../../types/llm/ProviderTypes';
 
 interface BufferedUsage {
   prompt_tokens?: number;
@@ -25,6 +28,7 @@ interface BufferedToolCall {
   };
   reasoning_details?: unknown;
   thought_signature?: unknown;
+  anthropic_thinking_blocks?: AnthropicThinkingBlock[];
   [key: string]: unknown;
 }
 
@@ -44,6 +48,9 @@ function normalizeBufferedToolCall(toolCall: BufferedToolCall): ToolCall {
       : undefined,
     thought_signature: typeof toolCall.thought_signature === 'string'
       ? toolCall.thought_signature
+      : undefined,
+    anthropic_thinking_blocks: Array.isArray(toolCall.anthropic_thinking_blocks)
+      ? toolCall.anthropic_thinking_blocks
       : undefined
   };
 }
@@ -58,6 +65,9 @@ export class BufferedSSEStreamProcessor {
     let isCompleted = false;
     let usage: BufferedUsage | undefined;
     let metadata: Record<string, unknown> | undefined = undefined;
+    // A fatal error frame delivered over HTTP 200; thrown after the queue drains.
+    let streamError: string | undefined = undefined;
+    let streamErrorFrame: unknown;
     const toolCallsAccumulator: Map<number, BufferedToolCall> = new Map();
 
     const parser = createParser((event: ParseEvent) => {
@@ -81,6 +91,18 @@ export class BufferedSSEStreamProcessor {
 
       try {
         const parsed = JSON.parse(event.data) as BufferedParsedEvent;
+
+        // Fatal in-stream error (HTTP 200, then an {"error": {...}} frame). Stop
+        // consuming; the throw after the drain is the real outcome.
+        if (options.extractError) {
+          const errorMessage = options.extractError(parsed);
+          if (errorMessage) {
+            streamError = errorMessage;
+            streamErrorFrame = parsed;
+            isCompleted = true;
+            return;
+          }
+        }
 
         if (options.extractMetadata) {
           metadata = {
@@ -132,6 +154,9 @@ export class BufferedSSEStreamProcessor {
               if (toolCall.thought_signature) {
                 accumulated.thought_signature = toolCall.thought_signature;
               }
+              if (Array.isArray(toolCall.anthropic_thinking_blocks)) {
+                accumulated.anthropic_thinking_blocks = toolCall.anthropic_thinking_blocks;
+              }
 
               toolCallsAccumulator.set(index, accumulated);
               shouldYieldToolCalls = options.toolCallThrottling?.initialYield !== false;
@@ -162,6 +187,9 @@ export class BufferedSSEStreamProcessor {
               if (toolCall.thought_signature && !existing.thought_signature) {
                 existing.thought_signature = toolCall.thought_signature;
               }
+              if (Array.isArray(toolCall.anthropic_thinking_blocks) && !existing.anthropic_thinking_blocks) {
+                existing.anthropic_thinking_blocks = toolCall.anthropic_thinking_blocks;
+              }
             }
           }
 
@@ -182,7 +210,8 @@ export class BufferedSSEStreamProcessor {
         }
 
         const finishReason = options.extractFinishReason(parsed);
-        if (finishReason === 'stop' || finishReason === 'length' || finishReason === 'tool_calls') {
+        if (!options.usageArrivesAfterFinish
+          && (finishReason === 'stop' || finishReason === 'length' || finishReason === 'tool_calls')) {
           const finalToolCalls = getFinalToolCalls(toolCallsAccumulator, options);
           eventQueue.push({
             content: '',
@@ -209,6 +238,14 @@ export class BufferedSSEStreamProcessor {
         yield chunk;
       }
     }
+
+    if (streamError) {
+      throw createProviderStreamError(
+        streamError,
+        options.providerName || options.debugLabel || 'llm',
+        streamErrorFrame
+      );
+    }
   }
 }
 
@@ -217,11 +254,7 @@ function formatUsage(usage: BufferedUsage | undefined): StreamChunk['usage'] {
     return undefined;
   }
 
-  return {
-    promptTokens: usage.prompt_tokens || usage.promptTokenCount || usage.promptTokens || usage.input_tokens || 0,
-    completionTokens: usage.completion_tokens || usage.candidatesTokenCount || usage.completionTokens || usage.output_tokens || 0,
-    totalTokens: usage.total_tokens || usage.totalTokenCount || usage.totalTokens || 0
-  };
+  return TokenUsageExtractor.normalize(usage);
 }
 
 function getFinalToolCalls(

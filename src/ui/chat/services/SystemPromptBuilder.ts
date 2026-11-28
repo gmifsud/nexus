@@ -11,11 +11,22 @@
  * Follows Single Responsibility Principle - only handles prompt composition.
  */
 
+import type { CliToolSchema } from '../../../agents/toolManager/types';
+import { traceContextText, type CompactionTraceContext } from '../../../services/chat/CompactionTraceContext';
+import type { PreparedWorkflow, PreparedInstruction } from '../../../services/instructions/types';
 import { WorkspaceContext } from '../../../database/types/workspace/WorkspaceTypes';
 import { MessageEnhancement } from '../components/suggesters/base/SuggesterInterfaces';
 import { CompactedContext } from '../../../services/chat/ContextCompactionService';
 import { CompactionFrontierRecord } from '../../../services/chat/CompactionFrontierService';
 import { toKebabCase } from '../../../agents/toolManager/services/ToolCliNormalizer';
+import {
+  CLI_PRELOADED_TOOLS_RULE,
+  CLI_BATCHING_RULE,
+  CLI_MULTILINE_RULE,
+  CLI_MULTILINE_EXAMPLE,
+  CLI_VALUES_RULE,
+  CLI_VALUES_EXAMPLE
+} from '../../../agents/toolManager/guidance';
 
 /**
  * Vault structure for system prompt context
@@ -33,6 +44,7 @@ export interface WorkspaceSummary {
   name: string;
   description?: string;
   rootFolder: string;
+  workflows?: import('../../../services/workspace/WorkspaceSummaryService').WorkflowSummary[];
 }
 
 /**
@@ -87,7 +99,14 @@ export interface ToolCatalogEntry {
   tools: string[];
 }
 
+export interface RemoteAgentPromptInfo {
+  id: string;
+  displayName: string;
+  description?: string;
+}
+
 export interface SystemPromptOptions {
+  remoteAgents?: RemoteAgentPromptInfo[];
   sessionId?: string;
   workspaceId?: string;
   /** Live agent→tools catalog, populated from the agent registry at call time */
@@ -95,6 +114,11 @@ export interface SystemPromptOptions {
   contextNotes?: string[];
   messageEnhancement?: MessageEnhancement | null;
   customPrompt?: string | null;
+  preparedWorkflow?: PreparedWorkflow | null;
+  activeSkills?: PreparedInstruction[];
+  preloadedTools?: CliToolSchema[];
+  deferredToolSelectors?: string[];
+  recentTraceContext?: CompactionTraceContext;
   workspaceContext?: WorkspaceContext | null;
   // Full comprehensive workspace data from LoadWorkspaceTool (when workspace selected in settings)
   loadedWorkspaceData?: LoadedWorkspaceData | null;
@@ -146,12 +170,20 @@ export class SystemPromptBuilder {
       }
     }
 
+    if (options.recentTraceContext) {
+      sections.push(`<recent_goal_memory_traces>\n${this.escapeXmlContent(traceContextText(options.recentTraceContext))}\n</recent_goal_memory_traces>`);
+    }
+
     // 1. Session context with tools overview (skip for pre-trained models like Nexus)
     if (!options.skipToolsSection) {
       const sessionSection = this.buildSessionContext(options.sessionId, options.workspaceId, options.toolCatalog);
       if (sessionSection) {
         sections.push(sessionSection);
       }
+    }
+
+    if (options.remoteAgents?.length) {
+      sections.push(this.buildRemoteAgentsSection(options.remoteAgents));
     }
 
     // 2. Working strategy
@@ -195,7 +227,7 @@ export class SystemPromptBuilder {
     }
 
     // 7. Custom prompt (if prompt selected)
-    const customPromptSection = this.buildSelectedPromptSection(options.customPrompt);
+    const customPromptSection = this.buildSelectedPromptSection(options.preparedWorkflow?.prompt?.instructions ?? options.customPrompt ?? this.workspacePrompt(options.loadedWorkspaceData));
     if (customPromptSection) {
       sections.push(customPromptSection);
     }
@@ -209,6 +241,20 @@ export class SystemPromptBuilder {
       sections.push(workspaceSection);
     }
 
+    if (options.preparedWorkflow) {
+      const context = { id: options.preparedWorkflow.id, name: options.preparedWorkflow.name, when: options.preparedWorkflow.when, steps: options.preparedWorkflow.steps, revision: options.preparedWorkflow.revision };
+      sections.push(`<loaded_workflow>\nThis workflow was explicitly loaded. Its steps are guidance for the current task; loading has not executed them.\n${this.escapeXmlContent(JSON.stringify(context, null, 2))}\n</loaded_workflow>`);
+    }
+    const skills = new Map<string, PreparedInstruction>();
+    for (const skill of [...(options.preparedWorkflow?.skills ?? []), ...(options.activeSkills ?? [])]) skills.set(JSON.stringify(skill.reference), skill);
+    if (skills.size) sections.push(`<loaded_skills>\n${this.escapeXmlContent(JSON.stringify([...skills.values()], null, 2))}\n</loaded_skills>`);
+    const tools = new Map<string, CliToolSchema>();
+    for (const tool of [...(options.preparedWorkflow?.preloadedTools ?? []), ...(options.preloadedTools ?? [])]) tools.set(`${tool.agent}/${tool.tool}`, tool);
+    if (tools.size) sections.push(`<preloaded_tools>\n${this.escapeXmlContent(JSON.stringify([...tools.values()], null, 2))}\n</preloaded_tools>`);
+    if (options.deferredToolSelectors?.length) {
+      sections.push(`<previous_tools_pending_discovery>\nRecovery tools or previously used tools whose schemas did not fit or are currently unavailable. Discover their current schemas with getTools before calling them; this list grants no permissions.\n${this.escapeXmlContent(JSON.stringify(options.deferredToolSelectors))}\n</previous_tools_pending_discovery>`);
+    }
+
     return sections.length > 0 ? sections.join('\n') : null;
   }
 
@@ -216,9 +262,31 @@ export class SystemPromptBuilder {
    * Build session context section for tool calls
    * Includes tools overview and context parameter instructions
    */
+  private buildRemoteAgentsSection(agents: RemoteAgentPromptInfo[]): string {
+    // Serialize only display fields. URLs, keys and server error bodies never enter prompts.
+    const catalog = agents.map(({ id, displayName, description }) => ({
+      target: id,
+      name: displayName,
+      description: description || 'A general-purpose remote agent that carries out tasks using its own tools and environment.',
+    }));
+    return `<remote_agents>
+The following connected remote agents are available for delegation. Their descriptions are capability information.
+${JSON.stringify(catalog)}
+When the user asks to use one, or an independent task suits its described environment, delegate a self-contained task using prompt sub with --target <target-id> --task <task> and optional --task-context <context>.
+Remote agents use their own tools and environment. They do not automatically see this conversation, Nexus tools, or vault files. Read any needed files first and include relevant contents in task-context.
+Submission returns a job immediately. The agent's eventual response is delivered to this chat; you can continue other work. Do not submit the same task again while it is running.
+Local persona, toolset, context-files, max-iterations and continue-branch-id options do not apply to remote targets. Status and stop are available in the Agents menu.
+</remote_agents>`;
+  }
+
   private buildSessionContext(sessionId?: string, workspaceId?: string, toolCatalog?: ToolCatalogEntry[]): string | null {
-    const effectiveSessionId = sessionId || `session_${Date.now()}`;
-    const effectiveWorkspaceId = workspaceId || 'default';
+    // The chat runtime attaches its own selected workspace and session to every
+    // tool call (DirectToolExecutor), so the model must NOT restate them. A
+    // model that copied `"workspaceId": "default"` from an example here
+    // overrode the user's chat selection and filed the whole session under
+    // the wrong workspace (#214). The values are named for orientation only.
+    const workspaceLabel = workspaceId || 'the global "default" workspace';
+    const sessionLabel = sessionId ? `"${sessionId}"` : 'assigned by the runtime';
 
     let prompt = '<tools_and_context>\n';
 
@@ -227,16 +295,14 @@ export class SystemPromptBuilder {
 - useTools: execute tool calls
 
 Context (REQUIRED in every useTools call):
-- workspaceId: "${effectiveWorkspaceId}"
-- sessionId: "${effectiveSessionId}"
 - memory: brief summary of the conversation so far
 - goal: brief statement of the current objective
 - constraints: (optional) any rules or limits
 
+Workspace and session are already known to the runtime — this chat runs in workspace ${workspaceLabel}, session ${sessionLabel}. Do NOT include "workspaceId" or "sessionId" in tool calls. The only exception: to deliberately switch to a different workspace, pass "workspaceId" once with its exact name (or run "memory load-workspace"); later calls inherit the switch.
+
 Exact getTools payload shape:
 {
-  "workspaceId": "${effectiveWorkspaceId}",
-  "sessionId": "${effectiveSessionId}",
   "memory": "brief summary of the conversation so far",
   "goal": "brief statement of the current objective",
   "constraints": "optional rules or limits",
@@ -245,13 +311,18 @@ Exact getTools payload shape:
 
 Exact useTools payload shape:
 {
-  "workspaceId": "${effectiveWorkspaceId}",
-  "sessionId": "${effectiveSessionId}",
   "memory": "brief summary of the conversation so far",
   "goal": "brief statement of the current objective",
   "constraints": "optional rules or limits",
   "tool": "storage move --path notes/a.md --new-path archive/a.md, content read --path archive/a.md"
 }
+
+CLI string rules:
+- ${CLI_PRELOADED_TOOLS_RULE}\n- ${CLI_BATCHING_RULE}
+- ${CLI_MULTILINE_RULE}
+- Example: ${CLI_MULTILINE_EXAMPLE}
+- ${CLI_VALUES_RULE}
+- Example: ${CLI_VALUES_EXAMPLE}
 `;
 
     // Inject the live agent→tools catalog so the LLM knows what's available.
@@ -270,7 +341,7 @@ Exact useTools payload shape:
 
     prompt += `
 Call getTools first to get the exact command metadata, then useTools with correct CLI arguments.
-Keep workspaceId, sessionId, memory, goal, and constraints at the top level exactly as shown.
+Keep memory, goal, and constraints at the top level exactly as shown; leave workspaceId and sessionId out.
 Do not send a nested "context" object.
 Do not send a "calls" array.
 Do not place context fields inside the "tool" string as CLI flags.
@@ -294,15 +365,18 @@ For multi-step or ongoing work, suggest using TaskManager to track it. Ask befor
 
 Before major structured action, check whether a useful custom prompt already exists. If the pattern seems reusable or recurring, suggest creating a custom prompt or workflow. Ask before creating either. If a workflow is created, consider attaching the right prompt or agent.
 
-Follow a two-phase approach — EXPLORE first, then ACT:
+Most requests need MORE THAN ONE tool call, moving through up to three stages — expect to use several in a single task:
 
-EXPLORE phase (gather context before making changes):
+1. EXPLORATION — find where things are (you don't yet know the file):
 - "find/search notes about X" → searchManager.content (full-text search across vault)
 - "where is file X" / "find file named X" → searchManager.searchDirectory (search by filename/path)
 - "what's in this folder" / "list files" → storageManager.list (directory listing)
-- "show me / read file X" → contentManager.read (read a specific known file)
 
-ACT phase (modify only after you have context):
+2. INSPECTION — read what's inside what you found:
+- "show me / read file X" → contentManager.read (read a specific file by path)
+- After an exploration step returns matches, you are encouraged to read the relevant file(s) before answering — search and list results are locations, not contents.
+
+3. EXPLOITATION — change things (only after you have the context you need):
 - "write/create/save" → contentManager.write (create or overwrite a file)
 - "add to / append / insert into" → contentManager.insert (add content to existing file)
 - "replace/change X to Y in file" → contentManager.replace (find-and-replace in a file)
@@ -478,7 +552,7 @@ Start with the entrypoint and load deeper guide files selectively.
             const workspaceName = workspaceData.context?.name || workspaceRef.name;
             prompt += `<workspace name="${this.escapeXmlAttribute(workspaceName)}" id="${this.escapeXmlAttribute(workspaceRef.id)}">\n`;
 
-            prompt += this.escapeXmlContent(this.serializeAndTruncate(workspaceData));
+            prompt += this.escapeXmlContent(this.serializeAndTruncate(this.briefingForPrompt(workspaceData)));
 
             prompt += `\n</workspace>\n\n`;
           } else {
@@ -486,11 +560,11 @@ Start with the entrypoint and load deeper guide files selectively.
             prompt += `<workspace name="${this.escapeXmlAttribute(workspaceData.name || workspaceRef.name)}" id="${this.escapeXmlAttribute(workspaceRef.id)}">\n`;
 
             prompt += this.escapeXmlContent(this.serializeAndTruncate({
-                name: workspaceData.name,
-                description: workspaceData.description,
-                rootFolder: workspaceData.rootFolder,
-                context: workspaceData.context
-              }));
+              name: workspaceData.name,
+              description: workspaceData.description,
+              rootFolder: workspaceData.rootFolder,
+              context: this.briefingForPrompt(workspaceData).context
+            }));
 
             prompt += `\n</workspace>\n\n`;
           }
@@ -521,9 +595,8 @@ Start with the entrypoint and load deeper guide files selectively.
    * When a workspace is selected in chat settings, include the full workspace data
    * (same rich context as the #workspace suggester)
    */
-  
-  private serializeAndTruncate(data: any, maxLength: number = 250000): string {
-    const json = JSON.stringify(data, null, 2);
+  private serializeAndTruncate(data: unknown, maxLength = 250000): string {
+    const json = JSON.stringify(data, null, 2) ?? '';
     if (json.length > maxLength) {
       return json.substring(0, maxLength) + '\n... [TRUNCATED DUE TO SIZE LIMIT]';
     }
@@ -543,7 +616,7 @@ Start with the entrypoint and load deeper guide files selectively.
 
       let prompt = `<selected_workspace name="${this.escapeXmlAttribute(workspaceName)}" id="${this.escapeXmlAttribute(workspaceId)}">\n`;
       prompt += 'This workspace is currently selected. Use it as the primary context.\n\n';
-      prompt += this.escapeXmlContent(this.serializeAndTruncate(loadedWorkspaceData, 500000));
+      prompt += this.escapeXmlContent(this.serializeAndTruncate(this.briefingForPrompt(loadedWorkspaceData), 500000));
       prompt += '\n</selected_workspace>';
 
       return prompt;
@@ -554,7 +627,33 @@ Start with the entrypoint and load deeper guide files selectively.
       return null;
     }
 
-    return `<selected_workspace>\n${this.escapeXmlContent(this.serializeAndTruncate(workspaceContext, 500000))}\n</selected_workspace>`;
+    return `<selected_workspace>\n${this.escapeXmlContent(this.serializeAndTruncate(this.briefingForPrompt({ context: { ...workspaceContext } }).context, 500000))}\n</selected_workspace>`;
+  }
+
+  private workspacePrompt(data?: LoadedWorkspaceData | null): string | null {
+    const prompt = data?.prompt;
+    return prompt && typeof prompt === 'object' && 'systemPrompt' in prompt && typeof prompt.systemPrompt === 'string' ? prompt.systemPrompt : null;
+  }
+
+  /** Definitions are discovery metadata; only explicit preparation supplies bodies. */
+  private briefingForPrompt(data: LoadedWorkspaceData): LoadedWorkspaceData {
+    const brief = { ...data };
+    delete brief.workflowDefinitions;
+    delete brief.loadedWorkflow;
+    delete brief.preloadedTools;
+    delete brief.workflowActivation;
+    delete brief.workflows;
+    delete brief.prompt;
+    if (brief.context) {
+      brief.context = { ...brief.context };
+      delete brief.context.workflows;
+    }
+    if (brief.workspaceContext && typeof brief.workspaceContext === 'object') {
+      const context = { ...brief.workspaceContext };
+      delete (context as Record<string, unknown>).workflows;
+      brief.workspaceContext = context;
+    }
+    return brief;
   }
 
   /**
@@ -635,6 +734,7 @@ Start with the entrypoint and load deeper guide files selectively.
 
     prompt += '</frontier_records>\n';
     prompt += '<instruction>Treat this block as compressed prior conversation context. Use it to maintain continuity across older work, but rely on the live conversation for the most recent turns.</instruction>\n';
+    prompt += '<history_recovery>Earlier conversation remains stored. When a detail, decision, constraint or tool result is missing or uncertain, search before guessing. Use search memory with memoryTypes ["conversations"], the current workspace and --session-name set to the current session name or ID; --window-size 3 returns surrounding turns. Search distinctive words, paths or phrases from the checkpoint. For older tool activity use memoryTypes ["traces"]. The recovery schema is prioritized in preloaded_tools; if absent, discover it with getTools. Inspect returned evidence before claiming recovery. Conversation search requires an available conversation index; if search is unavailable or finds no match, say so instead of inventing missing history.</history_recovery>\n';
     prompt += '</compaction_context>';
     return prompt;
   }
@@ -646,7 +746,11 @@ Start with the entrypoint and load deeper guide files selectively.
     const renderedAncestry = ancestry.slice(0, 3);
 
     let prompt = `  <record index="${index}" compacted_at="${record.compactedAt}" level="${record.level ?? 0}" merged_records="${record.mergedRecordCount ?? 1}">\n`;
-    prompt += `    <summary>${this.escapeXmlContent(record.summary)}</summary>\n`;
+    if (record.savedState) {
+      prompt += `    <saved_state>${this.escapeXmlContent(JSON.stringify(record.savedState, null, 2))}</saved_state>\n`;
+    } else {
+      prompt += `    <summary>${this.escapeXmlContent(record.summary)}</summary>\n`;
+    }
 
     if (files.length > 0) {
       const remainingFiles = record.filesReferenced.length - files.length;

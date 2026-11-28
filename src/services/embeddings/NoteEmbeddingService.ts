@@ -25,23 +25,98 @@ import type { EmbeddingEngine } from './EmbeddingEngine';
 import { preprocessContent, hashContent } from './EmbeddingUtils';
 import type { SQLiteCacheManager } from '../../database/storage/SQLiteCacheManager';
 import type { QueryParams } from '../../database/repositories/base/BaseRepository';
+import { EmbeddingAdapter, type QueryAdapter } from './adapter/EmbeddingAdapter';
 
 const asQueryParams = (params: unknown[]): QueryParams => params as unknown as QueryParams;
+
+/**
+ * True when an error means the note is no longer at the path we read.
+ *
+ * `embedNote` already checks the vault index before reading, but the index and
+ * the filesystem disagree for a moment while a file is being moved, so the
+ * guard can pass and the read still fail. Re-embedding is debounced by ten
+ * seconds, which makes that window easy to hit: create a note and move or
+ * delete it shortly after and the timer fires against the old path.
+ *
+ * That is a normal outcome rather than a failure. The vault's rename and
+ * delete handlers own re-pointing and removing the embedding, so there is
+ * nothing here to repair and nothing worth reporting.
+ */
+function isMissingFileError(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT') {
+    return true;
+  }
+  return error instanceof Error && /ENOENT|no such file or directory/i.test(error.message);
+}
 
 export interface SimilarNote {
   notePath: string;
   distance: number;
 }
 
+/**
+ * Escape character used for the `LIKE` patterns built from caller path scopes.
+ *
+ * Vault folders legitimately contain `%` and `_` (`_Base/` is a real example),
+ * both of which are LIKE wildcards. Without an ESCAPE clause `_Base%` would
+ * also match `xBase/…`, quietly widening the very scope the caller asked to
+ * narrow.
+ */
+const LIKE_ESCAPE = '\\';
+
+function escapeLikeLiteral(value: string): string {
+  return value.replace(/[\\%_]/g, character => LIKE_ESCAPE + character);
+}
+
+/**
+ * Build the optional `WHERE` clause that confines the candidate scan to a set
+ * of path prefixes.
+ *
+ * The clause is deliberately a SUPERSET of what the caller ultimately wants: it
+ * matches on `startsWith` semantics only, so a caller scoping to `_Base` still
+ * sees `_Baseball/` rows here. Anchoring to a folder boundary — and matching
+ * globs that do not reduce to a prefix at all — stays with the caller's own
+ * second pass. The job of this clause is narrower: keep the `ORDER BY distance
+ * LIMIT n` candidate window from being spent entirely on rows that are out of
+ * scope, which is what made a scoped search return nothing.
+ *
+ * An empty prefix means "anywhere in the vault". Because the prefixes are OR'd,
+ * a single unbounded entry makes the whole union unbounded, so scoping is
+ * dropped rather than applied partially.
+ */
+function buildPathPrefixScope(pathPrefixes?: string[]): { where: string; params: string[] } {
+  if (!pathPrefixes || pathPrefixes.length === 0) {
+    return { where: '', params: [] };
+  }
+
+  if (pathPrefixes.some(prefix => prefix.length === 0)) {
+    return { where: '', params: [] };
+  }
+
+  const clauses = pathPrefixes.map(() => `em.notePath LIKE ? ESCAPE '${LIKE_ESCAPE}'`);
+  return {
+    where: `WHERE ${clauses.join(' OR ')}`,
+    params: pathPrefixes.map(prefix => `${escapeLikeLiteral(prefix)}%`)
+  };
+}
+
 export class NoteEmbeddingService {
   private app: App;
   private db: SQLiteCacheManager;
   private engine: EmbeddingEngine;
+  /** Query-side learned transform; identity by default (no behavior change). */
+  private queryAdapter: QueryAdapter;
 
-  constructor(app: App, db: SQLiteCacheManager, engine: EmbeddingEngine) {
+  constructor(app: App, db: SQLiteCacheManager, engine: EmbeddingEngine, queryAdapter?: QueryAdapter) {
     this.app = app;
     this.db = db;
     this.engine = engine;
+    this.queryAdapter = queryAdapter ?? EmbeddingAdapter.identity();
+  }
+
+  /** Swap the query-side adapter (e.g. after the dream job trains a new one). */
+  setQueryAdapter(adapter: QueryAdapter): void {
+    this.queryAdapter = adapter;
   }
 
   /**
@@ -118,7 +193,14 @@ export class NoteEmbeddingService {
         );
       }
     } catch (error) {
-      console.error(`[NoteEmbeddingService] Failed to embed note ${notePath}:`, error);
+      if (isMissingFileError(error)) {
+        // The note moved or was deleted between scheduling and now.
+        return;
+      }
+
+      // Deliberately not logged here. Every caller — EmbeddingWatcher,
+      // IndexingQueue — already reports failures with its own context, so
+      // logging and rethrowing printed each one twice, with two stacks.
       throw error;
     }
   }
@@ -169,17 +251,30 @@ export class NoteEmbeddingService {
    *
    * @param query - Search query
    * @param limit - Maximum number of results (default: 10)
+   * @param pathPrefixes - Optional path prefixes to confine the candidate scan
+   *   to. Omitted (the default) searches the whole vault, so existing callers
+   *   are unaffected.
    * @returns Array of matching notes with distance scores
    */
-  async semanticSearch(query: string, limit = 10): Promise<SimilarNote[]> {
+  async semanticSearch(query: string, limit = 10, pathPrefixes?: string[]): Promise<SimilarNote[]> {
     try {
-      // Generate query embedding
+      // Generate query embedding, then apply the query-side adapter.
+      // Identity adapter returns the vector untouched (zero behavior change).
       const queryEmbedding = await this.engine.generateEmbedding(query);
-      const queryBuffer = Buffer.from(queryEmbedding.buffer);
+      const adaptedQuery = this.queryAdapter.transform(queryEmbedding);
+      const queryBuffer = Buffer.from(adaptedQuery.buffer);
 
       // 1. FETCH CANDIDATES
       // Fetch 3x the limit to allow for re-ranking
       const candidateLimit = limit * 3;
+
+      // The scope has to be IN the query. This window is `ORDER BY distance
+      // LIMIT n` over the whole vault, so filtering its output afterwards is
+      // not a filter at all — it is a filter applied to whatever the global
+      // ranking happened to leave behind. Notes under a requested folder that
+      // rank below the window are simply never seen, and the caller gets an
+      // empty list indistinguishable from "nothing matches" (#323).
+      const scope = buildPathPrefixScope(pathPrefixes);
 
       const candidates = await this.db.query<{ notePath: string; distance: number; updated: number }>(`
         SELECT
@@ -188,9 +283,10 @@ export class NoteEmbeddingService {
           vec_distance_l2(ne.embedding, ?) as distance
         FROM note_embeddings ne
         JOIN embedding_metadata em ON em.rowid = ne.rowid
+        ${scope.where}
         ORDER BY distance
         LIMIT ?
-      `, asQueryParams([queryBuffer, candidateLimit]));
+      `, asQueryParams([queryBuffer, ...scope.params, candidateLimit]));
 
       // 2. RE-RANKING LOGIC
       const now = Date.now();
@@ -237,6 +333,30 @@ export class NoteEmbeddingService {
     } catch (error) {
       console.error('[NoteEmbeddingService] Semantic search failed:', error);
       return [];
+    }
+  }
+
+  /**
+   * Fetch the stored (document-side) embedding vector for a note, if present.
+   * Used by the retrieval-feedback miner to build training candidates without
+   * re-embedding. Returns the raw stored vector (no query adapter applied).
+   */
+  async getNoteVector(notePath: string): Promise<Float32Array | null> {
+    try {
+      const row = await this.db.queryOne<{ embedding: Uint8Array }>(
+        `SELECT ne.embedding FROM note_embeddings ne
+         JOIN embedding_metadata em ON em.rowid = ne.rowid
+         WHERE em.notePath = ?`,
+        [notePath]
+      );
+      if (!row?.embedding) {
+        return null;
+      }
+      const buf = row.embedding;
+      return new Float32Array(buf.buffer, buf.byteOffset, Math.floor(buf.byteLength / 4));
+    } catch (error) {
+      console.error(`[NoteEmbeddingService] Failed to read vector for ${notePath}:`, error);
+      return null;
     }
   }
 

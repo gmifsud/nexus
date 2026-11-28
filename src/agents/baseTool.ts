@@ -9,13 +9,14 @@ import {
 import { parseWorkspaceContext } from '../utils/contextUtils';
 import { enhanceSchemaDocumentation } from '../utils/validationUtils';
 import { JSONSchema } from '../types/schema/JSONSchemaTypes';
+import type { ToolExecutionPolicy } from './policy/ToolExecutionPolicy';
+import { CONSERVATIVE_TOOL_EXECUTION_POLICY } from './policy/ToolExecutionPolicy';
 
 // Import new validation utilities
 import {
   ValidationResultHelper,
   ValidationError,
-  ValidationResult,
-  ToolInterface
+  ValidationResult
 } from '../utils/validation/ValidationResultHelper';
 import {
   CommonValidators,
@@ -31,6 +32,7 @@ export abstract class BaseTool<T extends CommonParameters = CommonParameters, R 
   name: string;
   description: string;
   version: string;
+  private executionPolicy: Readonly<ToolExecutionPolicy> = CONSERVATIVE_TOOL_EXECUTION_POLICY;
 
   /** Parent workspace context for session tracking */
   protected parentContext?: CommonResult['workspaceContext'];
@@ -64,6 +66,15 @@ export abstract class BaseTool<T extends CommonParameters = CommonParameters, R 
    * @returns JSON schema object
    */
   abstract getParameterSchema(): JSONSchema;
+
+  getExecutionPolicy(): Readonly<ToolExecutionPolicy> {
+    return this.executionPolicy;
+  }
+
+  /** @internal Policies are bound from the source-owned registry inventory. */
+  setExecutionPolicy(policy: Readonly<ToolExecutionPolicy>): void {
+    this.executionPolicy = policy;
+  }
 
   /**
    * Get common parameter schema elements for workspace context
@@ -249,7 +260,7 @@ export abstract class BaseTool<T extends CommonParameters = CommonParameters, R 
     params?: T,
     context?: unknown
   ): R {
-    return ValidationResultHelper.createErrorResult(this as ToolInterface, error, params, this.toRecord(context));
+    return ValidationResultHelper.createErrorResult(this, error, params, this.toRecord(context));
   }
 
   /**
@@ -268,7 +279,7 @@ export abstract class BaseTool<T extends CommonParameters = CommonParameters, R 
     params?: T,
     additionalData?: unknown
   ): R {
-    return ValidationResultHelper.createSuccessResult(this as ToolInterface, data, params, this.toRecord(additionalData));
+    return ValidationResultHelper.createSuccessResult(this, data, params, this.toRecord(additionalData));
   }
 
   /**
@@ -307,7 +318,7 @@ export abstract class BaseTool<T extends CommonParameters = CommonParameters, R 
       minContextLength?: number;
     }
   ): ValidationError[] {
-    return CommonValidators.validateSessionContext(params, this as ToolInterface, options);
+    return CommonValidators.validateSessionContext(params, this, options);
   }
 
   /**

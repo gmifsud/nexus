@@ -17,10 +17,13 @@ import {
 } from '../types';
 import { GOOGLE_MODELS, GOOGLE_DEFAULT_MODEL } from './GoogleModels';
 import { WebSearchUtils } from '../../utils/WebSearchUtils';
+import { TokenUsageExtractor } from '../../utils/TokenUsageExtractor';
 import { ReasoningPreserver } from '../shared/ReasoningPreserver';
-import { SchemaValidator } from '../../utils/SchemaValidator';
-import { ThinkingEffortMapper } from '../../utils/ThinkingEffortMapper';
+import { ThinkingEffortMapper, clampThinkingEffortToHigh } from '../../utils/ThinkingEffortMapper';
+import type { ThinkingEffort } from '../../../../types/llm/ProviderTypes';
 import { ProviderHttpError } from '../shared/ProviderHttpClient';
+import { staticModelToModelInfo, getStaticModelPricing } from '../shared/StaticModelHelpers';
+import { extractStreamErrorMessage } from '../../streaming/streamErrorFrames';
 
 type JsonObject = Record<string, unknown>;
 
@@ -33,7 +36,8 @@ interface GooglePart extends JsonObject {
   functionResponse?: {
     name?: string;
   };
-  thought?: string;
+  /** Native generateContent marks thought-summary parts with `thought: true`. */
+  thought?: boolean | string;
   thinking?: string;
   thoughtSignature?: string;
   thought_signature?: string;
@@ -59,9 +63,20 @@ interface GoogleToolWrapper {
   functionDeclarations?: Array<{
     name?: string;
     description?: string;
-    parameters?: JsonObject;
+    parametersJsonSchema?: JsonObject;
   }>;
   googleSearch?: JsonObject;
+}
+
+interface GoogleThinkingConfig {
+  thinkingBudget?: number;
+  thinkingLevel?: 'low' | 'medium' | 'high' | 'xhigh';
+  /**
+   * Gemini only emits thought-summary parts (`thought: true`) when this is set.
+   * Without it the model still thinks, but the response carries no reasoning to
+   * display.
+   */
+  includeThoughts?: boolean;
 }
 
 interface GoogleGenerationConfig {
@@ -70,9 +85,7 @@ interface GoogleGenerationConfig {
     maxOutputTokens?: number;
     topK?: number;
     topP?: number;
-    thinkingConfig?: {
-      thinkingBudget: number;
-    };
+    thinkingConfig?: GoogleThinkingConfig;
   };
   systemInstruction?: {
     parts: Array<{ text: string }>;
@@ -95,14 +108,31 @@ interface GoogleUsage {
   promptTokenCount?: number;
   candidatesTokenCount?: number;
   totalTokenCount?: number;
+  cachedContentTokenCount?: number;
+  thoughtsTokenCount?: number;
   inputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
 }
 
+interface GoogleGroundingMetadata {
+  webSearchQueries?: string[];
+  groundingChunks?: Array<{
+    title?: string;
+    web?: { uri?: string; title?: string };
+    uri?: string;
+    publishedDate?: string;
+  }>;
+}
+
 interface GoogleResponse {
+  /** Present instead of candidates when the prompt itself was blocked. */
+  promptFeedback?: {
+    blockReason?: string;
+  };
   candidates?: Array<{
     finishReason?: string;
+    groundingMetadata?: GoogleGroundingMetadata;
     content?: {
       parts?: GooglePart[];
     };
@@ -135,35 +165,20 @@ interface GoogleResponse {
     promptTokenCount?: number;
     candidatesTokenCount?: number;
     totalTokenCount?: number;
+    cachedContentTokenCount?: number;
+    thoughtsTokenCount?: number;
     inputTokens?: number;
     outputTokens?: number;
     totalTokens?: number;
   };
-  groundingMetadata?: {
-    webSearchQueries?: unknown[];
-    groundingChunks?: Array<{
-      title?: string;
-      web?: {
-        uri?: string;
-      };
-      uri?: string;
-      publishedDate?: string;
-    }>;
-  };
+  groundingMetadata?: GoogleGroundingMetadata;
   functionCalls?: Array<{
     name?: string;
     response?: {
       results?: unknown[];
     };
   }>;
-  usage?: {
-    promptTokenCount?: number;
-    candidatesTokenCount?: number;
-    totalTokenCount?: number;
-    inputTokens?: number;
-    outputTokens?: number;
-    totalTokens?: number;
-  };
+  usage?: GoogleUsage;
 }
 
 export class GoogleAdapter extends BaseAdapter {
@@ -214,23 +229,29 @@ export class GoogleAdapter extends BaseAdapter {
         }];
       }
 
-      // Determine thinking budget based on options or tools
+      const model = options?.model || this.currentModel;
+
+      // Gemini 3 and Argon use thinking levels. Keep token budgets for older custom
+      // model IDs that users may still pass through the adapter explicitly.
       const effort = options?.thinkingEffort || 'medium';
-      const googleThinkingParams = ThinkingEffortMapper.getGoogleParams({ enabled: true, effort });
-      const thinkingBudget = googleThinkingParams?.thinkingBudget || 8192;
+      const thinkingConfig = this.getThinkingConfig(
+        model,
+        effort,
+        Boolean(options?.enableThinking)
+      );
+      const samplingConfig = this.getSamplingConfig(
+        model,
+        (options?.tools && options.tools.length > 0) ? 0 : (options?.temperature ?? 0.7)
+      );
 
       // Build config object with all generation settings
       const config: GoogleGenerationConfig = {
         generationConfig: {
-          // Use temperature 0 when tools are provided for more deterministic function calling
-          temperature: (options?.tools && options.tools.length > 0) ? 0 : (options?.temperature ?? 0.7),
-          maxOutputTokens: options?.maxTokens || 4096,
-          topK: 40,
-          topP: 0.95,
+          ...samplingConfig,
+          maxOutputTokens: this.getMaxOutputTokens(model, true, options?.maxTokens),
           // Enable thinking mode when tools are present or explicitly requested
-          // Gemini 2.5 Flash supports 0-24576 token thinking budget
           ...((options?.enableThinking || (options?.tools && options.tools.length > 0)) && {
-            thinkingConfig: { thinkingBudget }
+            thinkingConfig
           })
         }
       };
@@ -259,27 +280,6 @@ export class GoogleAdapter extends BaseAdapter {
           config.tools = convertedTools;
         }
 
-        // Validate each tool schema before sending to Google
-        let validationFailures = 0;
-        for (const toolWrapper of config.tools || []) {
-          const functionDeclarations = toolWrapper.functionDeclarations;
-          if (functionDeclarations) {
-            for (const tool of functionDeclarations) {
-              const validation = SchemaValidator.validateGoogleSchema(tool.parameters, tool.name);
-              if (!validation.valid) {
-                validationFailures++;
-                console.error(`[Google Adapter] ⚠️ Schema validation failed for tool "${tool.name}":`);
-                console.error(`[Google Adapter]    ${validation.error}`);
-                console.error(`[Google Adapter]    This may cause MALFORMED_FUNCTION_CALL errors`);
-              }
-            }
-          }
-        }
-
-        if (validationFailures > 0) {
-          console.error(`[Google Adapter] ❌ ${validationFailures} tool(s) have schema validation issues`);
-        }
-
         // Add function calling config - let model decide when to use tools
         config.toolConfig = {
           functionCallingConfig: {
@@ -291,7 +291,7 @@ export class GoogleAdapter extends BaseAdapter {
 
       // Build final request with config wrapper
       const request: GoogleRequest = {
-        model: options?.model || this.currentModel,
+        model,
         contents: contents,
         config: config
       };
@@ -304,11 +304,42 @@ export class GoogleAdapter extends BaseAdapter {
         method: 'POST',
         headers: this.buildGoogleHeaders(),
         body: JSON.stringify(this.buildGenerateContentBody(request)),
-        timeoutMs: 120_000
+        timeoutMs: this.isGemini4StandardModel(model) ? 900_000 : 120_000,
+        signal: options?.abortSignal
       });
 
+      const webSources = new Map<string, SearchResult>();
       yield* this.processNodeStream(nodeStream, {
         debugLabel: 'Google',
+        yieldMetadataUpdates: true,
+        extractMetadata: (chunk) => {
+          if (!options?.webSearch) return null;
+          const response = chunk as GoogleResponse;
+          for (const source of this.extractGoogleSources(response)) webSources.set(source.url, source);
+          const webSearchQueries = response.candidates?.[0]?.groundingMetadata?.webSearchQueries;
+          return webSources.size > 0 || webSearchQueries?.length
+            ? { webSearchResults: Array.from(webSources.values()), ...(webSearchQueries?.length ? { webSearchQueries } : {}) }
+            : null;
+        },
+        // generateContent?alt=sse answers HTTP 200 and then emits a google.rpc.Status
+        // frame -- {"error":{"code":400,"message":"...","status":"INVALID_ARGUMENT"}} --
+        // when the request is rejected after the connection is established. A prompt
+        // blocked by safety arrives as promptFeedback.blockReason with no candidates,
+        // which is likewise a dead stream rather than an empty answer.
+        extractError: (chunk) => {
+          const direct = extractStreamErrorMessage(chunk, 'Google streaming error');
+          if (direct) {
+            return direct;
+          }
+          if ((chunk as GoogleResponse).candidates?.[0]?.finishReason === 'CONTINUATION') {
+            return 'Google response is incomplete: long-decode continuation is not supported. Request a shorter answer.';
+          }
+          const blockReason = (chunk as GoogleResponse).promptFeedback?.blockReason;
+          if (typeof blockReason === 'string' && blockReason.length > 0) {
+            return `Google blocked this prompt (${blockReason})`;
+          }
+          return null;
+        },
         extractContent: (chunk) => {
           const response = chunk as GoogleResponse;
           // Surface error finish reasons as user-facing content before the stream ends
@@ -386,23 +417,12 @@ export class GoogleAdapter extends BaseAdapter {
         extractUsage: (chunk) => {
           const response = chunk as GoogleResponse;
           const usage = response.usageMetadata || response.usage;
-          if (!usage) {
-            return undefined;
-          }
-
-          return {
-            prompt_tokens: usage.promptTokenCount ?? usage.inputTokens,
-            completion_tokens: usage.candidatesTokenCount ?? usage.outputTokens,
-            total_tokens: usage.totalTokenCount ?? usage.totalTokens
-          };
+          return usage;
         },
         extractReasoning: (chunk) => {
           const response = chunk as GoogleResponse;
           const parts = response.candidates?.[0]?.content?.parts || [];
-          const thinkingText = parts
-            .map((part: GooglePart) => part.thought || part.thinking || '')
-            .filter(Boolean)
-            .join('');
+          const thinkingText = this.extractThinkingFromParts(parts);
           if (thinkingText) {
             return { text: thinkingText, complete: false };
           }
@@ -441,27 +461,7 @@ export class GoogleAdapter extends BaseAdapter {
 
   listModels(): Promise<ModelInfo[]> {
     try {
-      return Promise.resolve(GOOGLE_MODELS.map(model => ({
-        id: model.apiName,
-        name: model.name,
-        contextWindow: model.contextWindow,
-        maxOutputTokens: model.maxTokens,
-        supportsJSON: model.capabilities.supportsJSON,
-        supportsImages: model.capabilities.supportsImages,
-        supportsFunctions: model.capabilities.supportsFunctions,
-        supportsStreaming: model.capabilities.supportsStreaming,
-        supportsThinking: model.capabilities.supportsThinking,
-        costPer1kTokens: {
-          input: model.inputCostPerMillion / 1000,
-          output: model.outputCostPerMillion / 1000
-        },
-        pricing: {
-          inputPerMillion: model.inputCostPerMillion,
-          outputPerMillion: model.outputCostPerMillion,
-          currency: 'USD',
-          lastUpdated: new Date().toISOString()
-        }
-      })));
+      return Promise.resolve(GOOGLE_MODELS.map(model => staticModelToModelInfo(model)));
     } catch (error) {
       this.handleError(error, 'listing models');
       return Promise.resolve([]);
@@ -497,18 +497,20 @@ export class GoogleAdapter extends BaseAdapter {
       WebSearchUtils.validateWebSearchRequest('google', options.webSearch);
     }
 
+    const model = options?.model || this.currentModel;
     const request: GoogleRequest = {
-      model: options?.model || this.currentModel,
+      model,
       contents: [{
         role: 'user',
         parts: [{ text: prompt }]
       }],
       config: {
         generationConfig: {
-          temperature: options?.temperature,
-          maxOutputTokens: options?.maxTokens,
-          topK: 40,
-          topP: 0.95
+          ...this.getSamplingConfig(model, options?.temperature),
+          maxOutputTokens: this.getMaxOutputTokens(model, false, options?.maxTokens),
+          ...(this.isGemini4StandardModel(model) && options?.enableThinking && {
+            thinkingConfig: this.getThinkingConfig(model, options.thinkingEffort || 'medium', true)
+          })
         }
       }
     };
@@ -532,7 +534,7 @@ export class GoogleAdapter extends BaseAdapter {
       method: 'POST',
       headers: this.buildGoogleHeaders(),
       body: JSON.stringify(this.buildGenerateContentBody(request)),
-      timeoutMs: 60_000
+      timeoutMs: this.isGemini4StandardModel(model) ? 900_000 : 60_000
     });
     this.assertOk(response, `Google generation failed: HTTP ${response.status}`);
     const responseJson = response.json;
@@ -555,7 +557,13 @@ export class GoogleAdapter extends BaseAdapter {
       textContent,
       options?.model || this.currentModel,
       extractedUsage,
-      { webSearchResults },
+      {
+        webSearchResults,
+        thinking: this.extractThinkingFromParts(responseJson.candidates?.[0]?.content?.parts || []) || undefined,
+        // Preserve partial text and mark it incomplete without retrying a paid
+        // generation: long-decode continuation is outside the standard path.
+        ...(responseJson.candidates?.[0]?.finishReason === 'CONTINUATION' && { continuationRequired: true })
+      },
       finishReason,
       toolCalls
     );
@@ -573,18 +581,14 @@ export class GoogleAdapter extends BaseAdapter {
           return {
             name: toolDef.name,
             description: toolDef.description,
-            parameters: this.sanitizeSchemaForGoogle(toolDef.parameters || {})
+            // `parameters` is Google's protobuf Schema, not JSON Schema. The
+            // dedicated JSON field preserves maps (additionalProperties), union
+            // types and constraints instead of rejecting or stripping them.
+            // https://ai.google.dev/api/generate-content#FunctionDeclaration
+            parametersJsonSchema: toolDef.parameters || { type: 'object' }
           };
         })
     }];
-  }
-
-  /**
-   * Sanitize JSON Schema for Google's simplified schema format
-   * Delegates to SchemaValidator utility
-   */
-  private sanitizeSchemaForGoogle(schema: JsonObject): JsonObject {
-    return (SchemaValidator.sanitizeSchemaForGoogle(schema) ?? {}) as JsonObject;
   }
 
   private buildGoogleHeaders(): Record<string, string> {
@@ -611,6 +615,82 @@ export class GoogleAdapter extends BaseAdapter {
     };
   }
 
+  private getSamplingConfig(
+    model: string,
+    temperature: number | undefined
+  ): Pick<NonNullable<GoogleGenerationConfig['generationConfig']>, 'temperature' | 'topK' | 'topP'> {
+    // Gemini 3 asks callers to leave temperature at its default of 1.0 — lowering
+    // it can cause looping or degraded performance on reasoning-heavy work. topK
+    // and topP are not part of the Gemini 3 surface either, so send none of them
+    // and let the model self-tune. This includes the tool-calling path, where the
+    // older generations relied on temperature 0 for deterministic function calls.
+    // Argon ignores these controls; omit them as its API guidance recommends.
+    if (this.usesThinkingLevels(model)) {
+      return {};
+    }
+
+    return {
+      temperature,
+      topK: 40,
+      topP: 0.95
+    };
+  }
+
+  private getThinkingConfig(
+    model: string,
+    effort: ThinkingEffort,
+    includeThoughts: boolean
+  ): GoogleThinkingConfig {
+    // Ask for thought summaries whenever the user turned thinking on — Gemini
+    // withholds the `thought: true` parts the reasoning UI renders unless the
+    // request opts in, which is why Gemini alone streamed no reasoning.
+    const thoughts = includeThoughts ? { includeThoughts: true } : {};
+
+    // thinkingLevel and the legacy thinkingBudget are mutually exclusive: sending
+    // both in one request is rejected, so each generation gets exactly one.
+    if (this.usesThinkingLevels(model)) {
+      const levels = GOOGLE_MODELS.find(spec => spec.apiName === model)?.googleGeneration?.thinkingLevels;
+      const level = (effort === 'xhigh' || effort === 'max') && levels?.includes('xhigh')
+        ? 'xhigh'
+        : clampThinkingEffortToHigh(effort);
+      return { ...thoughts, thinkingLevel: model.startsWith('gemini-3-pro-preview') && level === 'medium' ? 'high' : level };
+    }
+
+    const params = ThinkingEffortMapper.getGoogleParams({ enabled: true, effort });
+    return { ...thoughts, thinkingBudget: params?.thinkingBudget || 8192 };
+  }
+
+  private isGemini4StandardModel(model: string): boolean {
+    return Boolean(GOOGLE_MODELS.find(spec => spec.apiName === model)?.googleGeneration);
+  }
+
+  private usesThinkingLevels(model: string): boolean {
+    // Only add confirmed model contracts; future Gemini generations may differ.
+    return model.startsWith('gemini-3') || this.isGemini4StandardModel(model);
+  }
+
+  private getMaxOutputTokens(model: string, stream: boolean, requested?: number): number | undefined {
+    if (!this.isGemini4StandardModel(model)) return requested;
+    const spec = GOOGLE_MODELS.find(candidate => candidate.apiName === model);
+    const ceiling = stream ? spec?.googleGeneration?.maxStreamingTokens : spec?.maxTokens;
+    // Keep caller budgets below the model's foreground output ceiling.
+    return Math.min(requested ?? spec?.maxTokens ?? 32768, ceiling ?? 32768);
+  }
+
+  protected generateCacheKey(prompt: string, options?: GenerateOptions): string {
+    const model = options?.model || this.currentModel;
+    if (!this.isGemini4StandardModel(model)) return super.generateCacheKey(prompt, options);
+    const key = super.generateCacheKey(prompt, {
+      ...options,
+      maxTokens: this.getMaxOutputTokens(model, false, options?.maxTokens)
+    });
+    // Gemini 4 standard models' buffered path honors thinking controls, so cached results must too.
+    return `${key}:${JSON.stringify({
+      enableThinking: Boolean(options?.enableThinking),
+      thinkingEffort: options?.thinkingEffort || 'medium'
+    })}`;
+  }
+
   private buildStreamingRequestSummary(
     request: GoogleRequest,
     options?: GenerateOptions
@@ -631,8 +711,8 @@ export class GoogleAdapter extends BaseAdapter {
         partTypes: parts.map((part: GooglePart) => {
           if (part?.functionCall) return 'functionCall';
           if (part?.functionResponse) return 'functionResponse';
-          if (part?.text) return 'text';
           if (part?.thought || part?.thinking || part?.thoughtSignature) return 'thinking';
+          if (part?.text) return 'text';
           return 'unknown';
         }),
         functionCallNames,
@@ -733,8 +813,22 @@ export class GoogleAdapter extends BaseAdapter {
 
   private extractTextFromParts(parts: GooglePart[]): string {
     return parts
-      .filter(part => part.text)
+      .filter(part => part.text && part.thought !== true && typeof part.thought !== 'string' && typeof part.thinking !== 'string')
       .map(part => part.text)
+      .join('');
+  }
+
+  private extractThinkingFromParts(parts: GooglePart[]): string {
+    return parts
+      .map((part) => {
+        if (part.thought === true) {
+          return part.text || '';
+        }
+        if (typeof part.thought === 'string') {
+          return part.thought;
+        }
+        return typeof part.thinking === 'string' ? part.thinking : '';
+      })
       .join('');
   }
 
@@ -746,12 +840,14 @@ export class GoogleAdapter extends BaseAdapter {
     try {
       const sources: SearchResult[] = [];
 
-      // Check for grounding metadata (Google's web search citations)
-      if (response.groundingMetadata?.webSearchQueries) {
-        const groundingChunks = response.groundingMetadata.groundingChunks || [];
+      // Google places grounding metadata on each candidate, and may return
+      // chunks without a webSearchQueries list.
+      const groundingMetadata = response.candidates?.[0]?.groundingMetadata || response.groundingMetadata;
+      if (groundingMetadata?.groundingChunks) {
+        const groundingChunks = groundingMetadata.groundingChunks;
         for (const chunk of groundingChunks) {
           const result = WebSearchUtils.validateSearchResult({
-            title: chunk.title || 'Unknown Source',
+            title: chunk.web?.title || chunk.title || 'Unknown Source',
             url: chunk.web?.uri || chunk.uri,
             date: chunk.publishedDate
           });
@@ -783,6 +879,7 @@ export class GoogleAdapter extends BaseAdapter {
     const reasonMap: Record<string, 'stop' | 'length' | 'tool_calls' | 'content_filter'> = {
       'STOP': 'stop',
       'MAX_TOKENS': 'length',
+      'CONTINUATION': 'length',
       'SAFETY': 'content_filter',
       'RECITATION': 'content_filter',
       'MALFORMED_FUNCTION_CALL': 'stop',
@@ -793,35 +890,11 @@ export class GoogleAdapter extends BaseAdapter {
 
   protected extractUsage(response: GoogleResponse): TokenUsage | undefined {
     const usage: GoogleUsage | undefined = response.usageMetadata || response.usage;
-    if (usage) {
-      return {
-        promptTokens: usage.promptTokenCount || usage.inputTokens || 0,
-        completionTokens: usage.candidatesTokenCount || usage.outputTokens || 0,
-        totalTokens: usage.totalTokenCount || usage.totalTokens || 0
-      };
-    }
-    return undefined;
-  }
-
-  private getCostPer1kTokens(modelId: string): { input: number; output: number } | undefined {
-    const model = GOOGLE_MODELS.find(m => m.apiName === modelId);
-    if (!model) return undefined;
-    
-    return {
-      input: model.inputCostPerMillion / 1000,
-      output: model.outputCostPerMillion / 1000
-    };
+    return TokenUsageExtractor.normalize(usage);
   }
 
   getModelPricing(modelId: string): Promise<ModelPricing | null> {
-    const costs = this.getCostPer1kTokens(modelId);
-    if (!costs) return Promise.resolve(null);
-
-    return Promise.resolve({
-      rateInputPerMillion: costs.input * 1000,
-      rateOutputPerMillion: costs.output * 1000,
-      currency: 'USD'
-    });
+    return Promise.resolve(getStaticModelPricing(GOOGLE_MODELS, modelId));
   }
 }
 

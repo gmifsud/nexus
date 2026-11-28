@@ -1,3 +1,4 @@
+import { projectTurn } from './ChatTurnStore';
 /**
  * ChatService - Native chatbot with direct agent integration
  *
@@ -9,6 +10,7 @@
 import { ConversationData, ChatMessage, ToolCall } from '../../types/chat/ChatTypes';
 import { getErrorMessage } from '../../utils/errorUtils';
 import { ToolCallService } from './ToolCallService';
+import { shouldPassToolSchemasToProvider } from '../llm/utils/ToolSchemaSupport';
 import type { ToolEventCallback } from './ToolCallService';
 import { CostTrackingService } from './CostTrackingService';
 import { ConversationQueryService } from './ConversationQueryService';
@@ -20,6 +22,8 @@ import type { PaginatedResult } from '../../types/pagination/PaginationTypes';
 import type { LLMService } from '../llm/core/LLMService';
 import type { JSONSchema } from '../../types/schema/JSONSchemaTypes';
 import type { ToolCallMessageHistoryOptions } from '../../database/repositories/interfaces/IMessageRepository';
+import type { ChatRuntimeEnvelope } from '../llm/runtime/ChatRuntimeEvent';
+import { isInterruptedCheckpoint, repairInterruptedTurn } from './TurnCheckpoint';
 
 interface ConversationListItem {
   id: string;
@@ -28,27 +32,6 @@ interface ConversationListItem {
   relevanceScore: number;
   created: number;
   lastUpdated: number;
-}
-
-interface ChatUsage {
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-}
-
-interface ChatStreamingChunk {
-  chunk: string;
-  complete: boolean;
-  messageId: string;
-  toolCalls?: ToolCall[];
-  metadata?: Record<string, unknown>;
-  reasoning?: string;
-  reasoningComplete?: boolean;
-  usage?: ChatUsage;
-  // Final-chunk-only fields for single-save persistence
-  provider?: string;
-  model?: string;
-  cost?: { totalCost: number; currency: string };
 }
 
 interface ChatMessageCreateParams {
@@ -80,6 +63,8 @@ interface MCPConnectorLike {
 }
 
 interface ConversationServiceDependency {
+  updateChatMessage?: (conversationId: string, messageId: string, updates: Partial<import('../../types/chat/ChatTypes').ConversationMessage>) => Promise<void>;
+  getDeviceId?: () => string | undefined;
   getConversation: (id: string, pagination?: { page?: number; pageSize?: number }) => Promise<ConversationData | null>;
   listConversations: (vaultName?: string, limit?: number, page?: number) => Promise<Array<{
     id: string;
@@ -218,6 +203,8 @@ export class ChatService {
       systemPrompt?: string;
       workspaceId?: string;
       sessionId?: string;
+      operationOrigin?: import('../../types/tools/ToolOperationTypes').ToolExecutionOrigin;
+      operationScopeId?: string;
       promptId?: string;
       workflowId?: string;
       workflowName?: string;
@@ -270,8 +257,19 @@ export class ChatService {
 
         // Generate streaming response
         let completeResponse = '';
+        let terminalError: string | undefined;
         for await (const chunk of this.generateResponseStreaming(conversation.id, initialMessage, options)) {
-          completeResponse += chunk.chunk;
+          if (chunk.event.type === 'assistant.delta') {
+            completeResponse += chunk.event.text;
+          } else if (chunk.event.type === 'turn.failed') {
+            terminalError = chunk.event.error.message;
+          } else if (chunk.event.type === 'turn.aborted') {
+            terminalError = chunk.event.reason || 'Generation was aborted.';
+          }
+        }
+
+        if (terminalError) {
+          return { success: false, conversationId: conversation.id, sessionId, error: terminalError };
         }
 
         // Trace assistant response
@@ -333,6 +331,8 @@ export class ChatService {
       systemPrompt?: string;
       workspaceId?: string;
       sessionId?: string;
+      operationOrigin?: import('../../types/tools/ToolOperationTypes').ToolExecutionOrigin;
+      operationScopeId?: string;
     }
   ): Promise<{
     success: boolean;
@@ -341,8 +341,26 @@ export class ChatService {
   }> {
     try {
       let messageId: string | undefined;
+      let terminalError: string | undefined;
+      let sawTerminal = false;
       for await (const chunk of this.conversationManager.sendMessage(conversationId, message, options)) {
         messageId = chunk.messageId;
+        if (chunk.event.type === 'turn.failed') {
+          sawTerminal = true;
+          terminalError = chunk.event.error.message;
+        } else if (chunk.event.type === 'turn.aborted') {
+          sawTerminal = true;
+          terminalError = chunk.event.reason || 'Generation was aborted.';
+        } else if (chunk.event.type === 'turn.completed') {
+          sawTerminal = true;
+        }
+      }
+
+      if (terminalError) {
+        return { success: false, messageId, error: terminalError };
+      }
+      if (!sawTerminal) {
+        return { success: false, messageId, error: 'Generation ended without a terminal event.' };
       }
 
       return {
@@ -374,17 +392,21 @@ export class ChatService {
       workspaceId?: string;
       sessionId?: string;
       messageId?: string;
+      operationOrigin?: import('../../types/tools/ToolOperationTypes').ToolExecutionOrigin;
+      operationScopeId?: string;
       abortSignal?: AbortSignal;
+      onToolLimitReached?: (completedIterations: number, abortSignal?: AbortSignal) => Promise<boolean>;
       excludeFromMessageId?: string;
       enableThinking?: boolean;
-      thinkingEffort?: 'low' | 'medium' | 'high';
+      webSearch?: boolean;
+      thinkingEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
       temperature?: number;
-      imageProvider?: 'google' | 'openrouter';
+      imageProvider?: 'google' | 'openrouter' | 'openai';
       imageModel?: string;
       transcriptionProvider?: string;
       transcriptionModel?: string;
     }
-  ): AsyncGenerator<ChatStreamingChunk, void, unknown> {
+  ): AsyncGenerator<ChatRuntimeEnvelope, void, unknown> {
     // Store current provider and session for backward compatibility
     if (options?.provider) {
       this.currentProvider = options.provider;
@@ -420,12 +442,53 @@ export class ChatService {
     }
   }
 
+  get turnStore() { return this.streamingResponseService.turnStore; }
+
+  retryResponseSave(generationId: string): Promise<void> {
+    return this.streamingResponseService.retrySave(generationId);
+  }
+
+  async updateMessage(conversationId: string, messageId: string, updates: Partial<import('../../types/chat/ChatTypes').ConversationMessage>): Promise<void> {
+    const update = this.dependencies.conversationService.updateChatMessage;
+    if (!update) throw new Error('Targeted message persistence is unavailable');
+    await update.call(this.dependencies.conversationService, conversationId, messageId, updates);
+  }
+
   /** Get conversation by ID */
   async getConversation(
     id: string,
     paginationOptions?: { page?: number; pageSize?: number }
   ): Promise<ConversationData | null> {
-    return this.conversationQueryService.getConversation(id, paginationOptions);
+    const conversation = await this.conversationQueryService.getConversation(id, paginationOptions);
+    if (!conversation) return conversation;
+
+    // A message saved as a mid-turn checkpoint with no live turn behind it was
+    // interrupted (crash, reload, or another device that stopped). Keep it as
+    // aborted, minus the tool calls that never finished.
+    const deviceId = this.dependencies.conversationService.getDeviceId?.();
+    const now = Date.now();
+    const repairs: Array<{ messageId: string; repair: ReturnType<typeof repairInterruptedTurn> }> = [];
+    conversation.messages = conversation.messages.map(message => {
+      const turn = this.turnStore.get(id, message.id);
+      if (turn && turn.saveState !== 'saved') return projectTurn(message, turn);
+      if (!turn && isInterruptedCheckpoint(message, deviceId, now)) {
+        const repair = repairInterruptedTurn(message);
+        repairs.push({ messageId: message.id, repair });
+        return { ...message, ...repair };
+      }
+      return message;
+    });
+
+    const update = this.dependencies.conversationService.updateChatMessage;
+    for (const { messageId, repair } of repairs) {
+      try {
+        await update?.call(this.dependencies.conversationService, id, messageId, { ...repair, replaceMetadata: true });
+      } catch (error) {
+        // The repaired view is still shown; the next load retries the save.
+        console.warn('[ChatService] Could not save an interrupted turn as aborted:', error);
+      }
+    }
+    return conversation;
   }
 
   /** Get messages for a conversation (paginated) */
@@ -515,6 +578,11 @@ export class ChatService {
    */
   getLLMService(): LLMService {
     return this.dependencies.llmService;
+  }
+
+  /** Use the same tool schemas as streaming when budgeting a model handoff. */
+  getContextTools(provider: string) {
+    return shouldPassToolSchemasToProvider(provider) ? this.toolCallService.getAvailableTools() : [];
   }
 
   /**

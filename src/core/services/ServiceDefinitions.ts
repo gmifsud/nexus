@@ -10,7 +10,7 @@
  */
 
 import type { App, Plugin, PluginManifest } from 'obsidian';
-import { Events } from 'obsidian';
+import { Events, normalizePath, Platform } from 'obsidian';
 import type { ServiceManager } from '../ServiceManager';
 import type { Settings } from '../../settings';
 import type { IStorageAdapter } from '../../database/interfaces/IStorageAdapter';
@@ -170,6 +170,88 @@ export const CORE_SERVICE_DEFINITIONS: ServiceDefinition[] = [
         })
     },
 
+    // Notes query index — vault notes + frontmatter as queryable SQL rows.
+    // In-memory, rebuilt at startup from the vault, kept fresh via metadataCache
+    // events; NOT persisted in the cache blob. See
+    // docs/plans/notes-query-index-plan.md. Background stage (default) — never
+    // blocks boot; nothing depends on it.
+    {
+        name: 'notesIndex',
+        dependencies: ['hybridStorageAdapter'],
+        create: defineService(async (context) => {
+            const { NotesIndexService } = await import('../../database/services/notesIndex/NotesIndexService');
+            const { NotesIndexBuilder } = await import('../../database/services/notesIndex/NotesIndexBuilder');
+
+            const adapter = await context.serviceManager.getService<IStorageAdapter>('hybridStorageAdapter');
+            if (!adapter) {
+                throw new Error('notesIndex: storage adapter unavailable');
+            }
+
+            // Hydration gate. `ensureSchema()` issues SQL on the adapter's shared
+            // connection, so it must not run before that connection exists —
+            // otherwise SQLiteCacheManager throws "Database not initialized" out
+            // of a background promise and the index stays empty all session.
+            const readyable = adapter as unknown as {
+                waitForQueryReady?: () => Promise<boolean>;
+                getInitError?: () => Error | null;
+            };
+            if (typeof readyable.waitForQueryReady === 'function') {
+                // The answer matters: `false` means the adapter never reached a
+                // query-ready state (init failed, or hydration failed/stalled).
+                const queryReady = await readyable.waitForQueryReady();
+                if (!queryReady && !adapter.isReady()) {
+                    // Storage itself is unusable — report the real cause instead
+                    // of letting the first statement fail with the generic
+                    // "Database not initialized".
+                    const cause = readyable.getInitError?.()?.message ?? 'storage adapter is not ready';
+                    throw new Error(`notesIndex: storage adapter failed to initialize (${cause})`);
+                }
+                if (!queryReady) {
+                    // The connection is open but hydration degraded. The notes
+                    // index is derived from the vault, not from hydrated data,
+                    // so it can still build correctly — say so rather than
+                    // failing silently either way.
+                    console.warn('[NotesIndex] storage hydration did not reach query-ready; building the notes index anyway (its data comes from the vault, not the cache).');
+                }
+            }
+
+            const provider = adapter as unknown as { getSqliteCache?: () => import('../../database/storage/SQLiteCacheManager').SQLiteCacheManager };
+            const sqlite = typeof provider.getSqliteCache === 'function' ? provider.getSqliteCache() : undefined;
+            if (!sqlite) {
+                throw new Error('notesIndex: SQLite cache unavailable');
+            }
+
+            const service = new NotesIndexService(sqlite);
+            // Lower the degrade cap on mobile (tighter memory) than desktop.
+            const builder = new NotesIndexBuilder(context.plugin.app, service, {
+                maxNotes: Platform.isMobile ? 50_000 : 250_000,
+                // So the vault subscriptions die with the plugin. Without this
+                // every reload leaves a builder writing into the SQLite handle
+                // the previous unload closed — see NotesIndexBuilder.stop().
+                plugin: context.plugin,
+            });
+            // Awaited (not `void`ed): startInBackground only awaits the schema
+            // and event wiring — the vault walk backgrounds itself — so a schema
+            // failure surfaces through this service's own rejection path
+            // (ServiceRegistrar logs it) instead of as an unhandled rejection.
+            await builder.startInBackground();
+
+            // "Nexus: Rebuild cache" closes the connection, deletes the cache
+            // blob and reopens an empty database. The JSONL replay restores
+            // workspaces/conversations/tasks but knows nothing about the notes
+            // index, whose source is the vault — so it has to rebuild itself or
+            // it answers "no notes" for the rest of the session.
+            const rebuildable = adapter as unknown as { onCacheRebuilt?: (cb: () => void) => unknown };
+            if (typeof rebuildable.onCacheRebuilt === 'function') {
+                rebuildable.onCacheRebuilt(() => {
+                    void builder.rebuildAfterCacheReset();
+                });
+            }
+
+            return builder;
+        })
+    },
+
     // Session service for session persistence
     {
         name: 'sessionService',
@@ -190,10 +272,24 @@ export const CORE_SERVICE_DEFINITIONS: ServiceDefinition[] = [
         dependencies: ['workspaceService', 'memoryService', 'sessionService'],
         create: defineService(async (context) => {
             const { SessionContextManager } = await import('../../services/SessionContextManager');
+            const { VaultSessionBindingsStore, SESSION_BINDINGS_FILE_NAME } = await import('../../services/session/SessionBindingsStore');
+            const { resolvePluginStorageRoot } = await import('../../database/storage/PluginStoragePathResolver');
             const sessionService = await context.serviceManager.getService<SessionService>('sessionService');
+            const workspaceService = await context.serviceManager.getService<WorkspaceService>('workspaceService');
 
             const manager = new SessionContextManager();
             manager.setSessionService(sessionService);
+            // Canonical ids for binds and handle partitions (#214), the same
+            // lookup ToolCallTraceService uses for traces.
+            manager.setWorkspaceResolver(workspaceService);
+            // Session bindings live in the plugin's own data folder inside the
+            // vault — resolved, never a literal root — so a handle's workspace
+            // and session survive a plugin reload.
+            const { dataRoot } = resolvePluginStorageRoot(context.app, context.plugin);
+            manager.setBindingsStore(new VaultSessionBindingsStore(
+                context.app.vault.adapter,
+                normalizePath(`${dataRoot}/${SESSION_BINDINGS_FILE_NAME}`)
+            ));
             return manager;
         })
     },
@@ -257,6 +353,97 @@ export const CORE_SERVICE_DEFINITIONS: ServiceDefinition[] = [
 
     // Custom prompt storage service for AgentManager
     {
+        name: 'instructionMetadataService',
+        dependencies: [],
+        create: defineService(async (context) => {
+            const { InstructionMetadataService } = await import('../../services/instructions/InstructionMetadataService');
+            return new InstructionMetadataService({
+                getSettings: () => context.settings.settings.instructionLibrary,
+                setSettings: value => { context.settings.settings.instructionLibrary = value; },
+                saveSettings: () => context.settings.saveSettings()
+            });
+        })
+    },
+    {
+        name: 'sessionWorkflowService',
+        dependencies: ['sessionContextManager', 'workspaceService', 'workflowPreparationService', 'skillService'],
+        create: defineService(async (context) => {
+            const { SessionWorkflowService } = await import('../../services/workflows/SessionWorkflowService');
+            const sessions = await context.serviceManager.getService<SessionContextManager>('sessionContextManager');
+            const workspaces = await context.serviceManager.getService<WorkspaceService>('workspaceService');
+            const prepare = await context.serviceManager.getService<import('../../services/workflows/WorkflowPreparationService').WorkflowPreparationService>('workflowPreparationService');
+            const skills = await context.serviceManager.getService<import('../../services/skills/SkillService').SkillService>('skillService');
+            return new SessionWorkflowService({
+                sessions,
+                getWorkspace: id => workspaces.getWorkspace(id),
+                prepare: (workspace, id) => prepare.prepare(workspace, id),
+                recordLoaded: references => skills.recordLoaded(references)
+            });
+        })
+    },
+    {
+        name: 'toolCatalogService',
+        dependencies: ['agentManager'],
+        create: defineService(async (context) => {
+            const { ToolCatalogService } = await import('../../agents/toolManager/services/ToolCatalogService');
+            const agents = await context.serviceManager.getService<AgentManager>('agentManager');
+            return new ToolCatalogService(() => new Map(agents.getAgents().map(agent => [agent.name, agent])));
+        })
+    },
+    {
+        name: 'workflowPreparationService',
+        dependencies: ['instructionLibraryService', 'toolCatalogService'],
+        create: defineService(async (context) => {
+            const { WorkflowPreparationService } = await import('../../services/workflows/WorkflowPreparationService');
+            const instructions = await context.serviceManager.getService<import('../../services/instructions/types').InstructionPreparationPort>('instructionLibraryService');
+            const catalog = await context.serviceManager.getService<import('../../services/instructions/types').ToolCatalogPort>('toolCatalogService');
+            return new WorkflowPreparationService(instructions, catalog);
+        })
+    },
+    {
+        name: 'skillService',
+        dependencies: ['instructionMetadataService'],
+        create: defineService(async (context) => {
+            const { SkillService } = await import('../../services/skills/SkillService');
+            const { migrateCoreSkillsSettings } = await import('../../services/skills/migrateCoreSkillsSettings');
+            const metadata = await context.serviceManager.getService<import('../../services/instructions/InstructionMetadataService').InstructionMetadataService>('instructionMetadataService');
+            const migration = await migrateCoreSkillsSettings({
+                get: () => context.settings.settings,
+                apply: (skills, apps) => { context.settings.settings.skills = skills; context.settings.settings.apps = apps; },
+                save: () => context.settings.saveSettings()
+            });
+            const service = new SkillService({
+                vault: context.app.vault,
+                getSettings: () => ({
+                    storage: context.settings.settings.storage,
+                    // A failed migration cannot authorize provider writes.
+                    skills: migration.ok ? context.settings.settings.skills : { version: 1, automaticImport: false, syncBackOnEdit: false }
+                }),
+                getStorageAdapter: () => context.serviceManager.getService<IStorageAdapter | null>('hybridStorageAdapter'),
+                availability: metadata,
+                onChanged: () => metadata.invalidate(),
+                onRenamed: async (from, to) => {
+                    const { updateWorkflowSkillReferences } = await import('../../services/workflows/updateWorkflowSkillReferences');
+                    const workspaces = await context.serviceManager.getService<WorkspaceService>('workspaceService');
+                    return updateWorkflowSkillReferences(workspaces, from, to);
+                }
+            });
+            service.startAfterLayoutReady(context.app);
+            return service;
+        })
+    },
+    {
+        name: 'instructionLibraryService',
+        dependencies: ['customPromptStorageService', 'skillService', 'instructionMetadataService'],
+        create: defineService(async (context) => {
+            const { InstructionLibraryService } = await import('../../services/instructions/InstructionLibraryService');
+            const prompts = await context.serviceManager.getService<CustomPromptStorageService>('customPromptStorageService');
+            const skills = await context.serviceManager.getService<import('../../services/instructions/types').InstructionSkillMutationPort>('skillService');
+            const metadata = await context.serviceManager.getService<import('../../services/instructions/InstructionMetadataService').InstructionMetadataService>('instructionMetadataService');
+            return new InstructionLibraryService(prompts, skills, metadata, skills);
+        })
+    },
+    {
         name: 'customPromptStorageService',
         dependencies: [],
         create: defineService(async (context) => {
@@ -298,6 +485,20 @@ export const CORE_SERVICE_DEFINITIONS: ServiceDefinition[] = [
                 });
 
                 // Start initialization in background (non-blocking)
+                let pausedSkills: import('../../services/skills/SkillService').SkillService | undefined;
+                adapter.setBeforeCacheRebuild(async () => {
+                    pausedSkills = await context.serviceManager.getService<import('../../services/skills/SkillService').SkillService>('skillService');
+                    const preserved = await pausedSkills.pauseForRebuild();
+                    if (!preserved.ok) throw new Error(preserved.error.message);
+                });
+                adapter.setAfterCacheRebuild(async () => {
+                    const skills = pausedSkills;
+                    pausedSkills = undefined;
+                    if (skills) {
+                        const resumed = await skills.resumeAfterRebuild();
+                        if (!resumed.ok) throw new Error(`Skills index could not resume after rebuild: ${resumed.error.message}`);
+                    }
+                });
                 // ChatView will show loading indicator until ready
                 void adapter.initialize(false);
                 return adapter;
@@ -442,20 +643,54 @@ export const CORE_SERVICE_DEFINITIONS: ServiceDefinition[] = [
     },
 
     {
+        name: 'remoteAgentRegistry',
+        create: defineService(async (context) => {
+            const { RemoteAgentConnectionRegistry } = await import('../../services/remoteAgents/RemoteAgentConnectionRegistry');
+            return new RemoteAgentConnectionRegistry(() => context.settings.settings.remoteAgents ?? []);
+        })
+    },
+
+    {
+        name: 'remoteAgentJobs',
+        dependencies: ['hybridStorageAdapter', 'remoteAgentRegistry', 'agentManager'],
+        create: defineService(async (context) => {
+            const { RemoteAgentJobService } = await import('../../services/remoteAgents/RemoteAgentJobService');
+            const { RemoteAgentJobRepository } = await import('../../database/repositories/RemoteAgentJobRepository');
+            const storage = await context.serviceManager.getService<IStorageAdapter>('hybridStorageAdapter');
+            const registry = await context.serviceManager.getService<import('../../services/remoteAgents/RemoteAgentConnectionRegistry').RemoteAgentConnectionRegistry>('remoteAgentRegistry');
+            const agentManager = await context.serviceManager.getService<AgentManager>('agentManager');
+            if (!storage || !registry) throw new Error('Remote agent dependencies are unavailable');
+            const service = new RemoteAgentJobService({
+                repository: new RemoteAgentJobRepository(storage),
+                registry,
+                vaultName: context.app.vault.getName(),
+                onError: () => console.error('[Remote agents] Job recovery or delivery failed; the saved job will be retried.'),
+            });
+            const promptManager = agentManager?.getAgent('promptManager') as import('../../agents/promptManager/promptManager').PromptManagerAgent | undefined;
+            promptManager?.setRemoteAgentJobs(service);
+            return service;
+        })
+    },
+
+    {
         name: 'workflowRunService',
-        dependencies: ['chatService', 'workspaceService', 'customPromptStorageService'],
+        dependencies: ['chatService', 'workspaceService', 'customPromptStorageService', 'workflowPreparationService', 'sessionWorkflowService'],
         create: defineService(async (context) => {
             const { WorkflowRunService } = await import('../../services/workflows/WorkflowRunService');
             const chatService = await context.serviceManager.getService<ChatService>('chatService');
             const workspaceService = await context.serviceManager.getService<WorkspaceService>('workspaceService');
             const customPromptStorage = await context.serviceManager.getService<CustomPromptStorageService>('customPromptStorageService');
+            const workflowPreparation = await context.serviceManager.getService<import('../../services/workflows/WorkflowPreparationService').WorkflowPreparationService>('workflowPreparationService');
+            const sessionWorkflows = await context.serviceManager.getService<import('../../services/instructions/types').SessionWorkflowPort>('sessionWorkflowService');
 
             return new WorkflowRunService({
                 app: context.app,
                 plugin: context.plugin,
                 chatService,
                 workspaceService,
-                customPromptStorage
+                customPromptStorage,
+                workflowPreparation,
+                sessionWorkflows
             });
         })
     },

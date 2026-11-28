@@ -13,6 +13,7 @@ import { ConversationList } from './components/ConversationList';
 import { MessageDisplay } from './components/MessageDisplay';
 import { ChatInput } from './components/ChatInput';
 import { ChatSettingsModal } from './components/ChatSettingsModal';
+import { ConfirmModal } from '../../settings/components/ConfirmModal';
 import { ChatService } from '../../services/chat/ChatService';
 import { ConversationData, ConversationMessage } from '../../types/chat/ChatTypes';
 import type NexusPlugin from '../../main';
@@ -34,6 +35,8 @@ import { UIStateController, UIStateControllerEvents } from './controllers/UIStat
 import { StreamingController } from './controllers/StreamingController';
 import { NexusLoadingController } from './controllers/NexusLoadingController';
 import { SubagentController } from './controllers/SubagentController';
+import { ChatLiveVoiceController } from './controllers/ChatLiveVoiceController';
+import { LiveVoiceContextBuilder } from '../../services/realtimeVoice/LiveVoiceContextBuilder';
 
 // Coordinators
 import { ToolStatusBar } from './components/ToolStatusBar';
@@ -52,6 +55,7 @@ import { ChatEventBinder } from './utils/ChatEventBinder';
 
 import { CHAT_VIEW_TYPES } from '../../constants/branding';
 import { getNexusPlugin } from '../../utils/pluginLocator';
+import { generateUUID } from '../../utils/uuid';
 
 // Nexus Lifecycle
 import { getWebLLMLifecycleManager } from '../../services/llm/adapters/webllm/WebLLMLifecycleManager';
@@ -61,6 +65,9 @@ import type { HybridStorageAdapter, ExternalSyncEvent } from '../../database/ada
 import type { ModelOption, PromptOption } from './types/SelectionTypes';
 import type { ToolEventData as ChatServiceToolEventData } from '../../services/chat/ToolCallService';
 import type { BranchViewContext } from './components/BranchHeader';
+import type { OverloadRetryNotice } from '../../services/llm/adapters/types';
+import { describeOverloadRetry } from '../../services/llm/adapters/shared/ProviderErrorMessages';
+import { LLMSettingsNotifier } from '../../services/llm/LLMSettingsNotifier';
 
 export const CHAT_VIEW_TYPE = CHAT_VIEW_TYPES.current;
 type ChatToolEventData = Parameters<ToolEventCoordinator['handleToolEvent']>[2];
@@ -89,6 +96,7 @@ export class ChatView extends ItemView {
   private uiStateController!: UIStateController;
   private streamingController!: StreamingController;
   private nexusLoadingController!: NexusLoadingController;
+  private liveVoiceController: ChatLiveVoiceController | null = null;
   private toolCallStateManager!: ToolCallStateManager;
   private toolEventCoordinator!: ToolEventCoordinator;
   private toolStatusBar!: ToolStatusBar;
@@ -99,6 +107,8 @@ export class ChatView extends ItemView {
 
   // Disposal guard - prevents polling loops from operating on detached DOM
   private isClosing = false;
+  /** Whether the status line currently holds an overload retry notice, so only that is cleared. */
+  private showingRetryNotice = false;
 
   // Search debounce timer for conversation search input
   private searchDebounceTimer: number | null = null;
@@ -111,10 +121,21 @@ export class ChatView extends ItemView {
   // Layout elements
   private layoutElements!: ChatLayoutElements;
 
+  /**
+   * `chatService` is NOT guaranteed to be present here. Obsidian's view factory
+   * (ChatUIManager.registerViewEarly) constructs ChatView during layout
+   * restoration — on every plugin reload and on cold start — which runs before
+   * the plugin's async service graph has produced chatService, so the factory
+   * passes null. `waitForChatServiceAndInitialize()` fills the field in later.
+   *
+   * Consequence: every collaborator below must receive chatService through a
+   * `getChatService()` accessor. Capturing `this.chatService` by value in this
+   * constructor pins the null forever and the collaborator never recovers.
+   */
   constructor(leaf: WorkspaceLeaf, private chatService: ChatService) {
     super(leaf);
     this.sessionCoordinator = new ChatSessionCoordinator({
-      chatService: this.chatService,
+      getChatService: () => this.chatService ?? null,
       component: this,
       getContainerEl: () => this.containerEl,
       getChatTitleEl: () => this.layoutElements?.chatTitle ?? null,
@@ -134,7 +155,7 @@ export class ChatView extends ItemView {
     });
     this.sendCoordinator = new ChatSendCoordinator({
       app: this.app,
-      chatService: this.chatService,
+      getChatService: () => this.chatService ?? null,
       getContainerEl: () => this.containerEl,
       getConversationManager: () => this.conversationManager ?? null,
       getMessageManager: () => this.messageManager ?? null,
@@ -143,6 +164,7 @@ export class ChatView extends ItemView {
       getMessageDisplay: () => this.messageDisplay ?? null,
       getStreamingController: () => this.streamingController ?? null,
       getPreservationService: () => this.preservationService,
+      ensurePreservationService: () => this.ensurePreservationService(),
       getStorageAdapter: () =>
         getNexusPlugin<NexusPlugin>(this.app)?.getServiceIfReady<HybridStorageAdapter>('hybridStorageAdapter') ?? null,
       onUpdateContextProgress: () => {
@@ -152,7 +174,8 @@ export class ChatView extends ItemView {
     this.subagentIntegration = new ChatSubagentIntegration({
       app: this.app,
       component: this,
-      chatService: this.chatService,
+      getChatService: () => this.chatService ?? null,
+      isGenerating: () => this.messageManager?.getIsLoading() ?? false,
       getConversationManager: () => this.conversationManager ?? null,
       getModelAgentManager: () => this.modelAgentManager ?? null,
       getStreamingController: () => this.streamingController ?? null,
@@ -395,7 +418,7 @@ export class ChatView extends ItemView {
 
       // Set up tool event callback for live UI updates
       this.chatService.setToolEventCallback((messageId, event, data) => {
-        this.handleToolEvent(messageId, event, data as unknown as ChatToolEventData);
+        this.handleToolEvent(messageId, event, data);
       });
     } catch {
       // ChatService initialization failed - continue with UI setup anyway
@@ -447,17 +470,34 @@ export class ChatView extends ItemView {
     errorDiv.createDiv({ cls: 'chat-service-error-text', text: 'Chat service unavailable. Please reload Obsidian.' });
   }
 
-  // eslint-disable-next-line @typescript-eslint/require-await -- Obsidian ItemView lifecycle method
   async onClose(): Promise<void> {
     // Signal polling loops to stop before any cleanup runs
     this.isClosing = true;
+    this.modelAgentManager?.cancelContextHandoff();
 
     // Notify Nexus lifecycle manager that ChatView is closing
     // This starts the idle timer for potential model unloading
     const lifecycleManager = getWebLLMLifecycleManager();
     lifecycleManager.handleChatViewClosed();
 
+    // A tool-limit prompt waits inside the active stream. Aborting first closes
+    // that prompt and prevents its answer from resuming a disposed view.
+    await this.messageManager?.interruptCurrentGeneration();
     this.cleanup();
+  }
+
+  private confirmToolContinuation(completedToolCalls: number, abortSignal?: AbortSignal): Promise<boolean> {
+    if (this.isClosing || abortSignal?.aborted) {
+      return Promise.resolve(false);
+    }
+
+    return ConfirmModal.confirm(this.app, {
+      variant: 'continue',
+      title: 'Continue using tools?',
+      body: `The assistant has completed ${completedToolCalls} tool calls. Continue to allow 25 more calls, or stop here.`,
+      cancelLabel: 'Stop',
+      abortSignal
+    });
   }
 
   /**
@@ -524,18 +564,38 @@ export class ChatView extends ItemView {
       onConversationUpdated: (conversation) => this.handleConversationUpdated(conversation),
       onLoadingStateChanged: (loading) => this.handleLoadingStateChanged(loading),
       onError: (message) => this.uiStateController.showError(message),
-      onToolCallsDetected: (messageId, toolCalls) =>
+      onToolCallsDetected: (messageId, toolCalls) => {
         this.toolEventCoordinator.handleToolCallsDetected(
           messageId,
           toolCalls as unknown as DetectedToolCalls
-        ),
-      onToolExecutionStarted: (messageId, toolCall) => this.toolEventCoordinator.handleToolExecutionStarted(messageId, toolCall),
+        );
+      },
+      onToolLimitReached: (completedToolCalls, abortSignal) =>
+        this.confirmToolContinuation(completedToolCalls, abortSignal),
+      onReasoningUpdate: (messageId, reasoningText, isComplete, segments) => {
+        const openedNewBlock = this.messageDisplay.updateMessageReasoning(
+          messageId,
+          reasoningText,
+          isComplete,
+          segments
+        );
+        if (openedNewBlock) {
+          // The model went back to thinking after writing: seal the text run so
+          // the next tokens render below this new block, not above it.
+          this.streamingController.beginNewTextRun(messageId);
+        }
+      },
+      onToolExecutionStarted: (messageId, toolCall) => {
+        this.toolEventCoordinator.handleToolExecutionStarted(messageId, toolCall);
+      },
       onToolExecutionCompleted: (messageId, toolId, result, success, error) =>
         this.toolEventCoordinator.handleToolExecutionCompleted(messageId, toolId, result, success, error),
       onMessageIdUpdated: (oldId, newId, updatedMessage) => this.handleMessageIdUpdated(oldId, newId, updatedMessage),
       onGenerationAborted: (messageId, _partialContent) => this.sendCoordinator.handleGenerationAborted(messageId),
       // Token usage tracking for local models with limited context
-      onUsageAvailable: (usage) => this.modelAgentManager.recordTokenUsage(usage.promptTokens, usage.completionTokens)
+      onUsageAvailable: (usage) => this.modelAgentManager.recordTokenUsage(usage.promptTokens, usage.completionTokens),
+      onCostUpdate: () => this.toolStatusBar?.updateCost(),
+      onProviderRetrying: (messageId, notice) => this.handleProviderRetrying(messageId, notice)
     };
     this.messageManager = new MessageManager(this.chatService, this.branchManager, messageEvents);
 
@@ -552,6 +612,27 @@ export class ChatView extends ItemView {
       modelAgentEvents,
       this.chatService.getConversationService() as unknown as ConstructorParameters<typeof ModelAgentManager>[2]
     );
+    this.modelAgentManager.configureContextHandoff({
+      prepare: request => this.sendCoordinator.prepareContextHandoff(request),
+      onCommitted: (metadata, candidate, conversationId) => {
+        const conversation = this.conversationManager.getCurrentConversation();
+        if (conversation?.id !== conversationId) return;
+        const settings = metadata.chatSettings;
+        if (conversation) conversation.metadata = {
+          ...metadata,
+          chatSettings: settings ? {
+            ...settings,
+            workspaceId: settings.workspaceId ?? undefined,
+            sessionId: settings.sessionId ?? undefined,
+            promptId: settings.promptId ?? undefined,
+            agentProvider: settings.agentProvider ?? undefined,
+            agentModel: settings.agentModel ?? undefined
+          } : undefined
+        };
+        if (candidate) this.messageDisplay?.showCompactionDivider(candidate.messagesRemoved);
+        void this.updateContextProgress();
+      }
+    });
 
     // Context tracking
     this.contextTracker = new ContextTracker(
@@ -568,8 +649,8 @@ export class ChatView extends ItemView {
       onSidebarToggled: (_visible) => { /* Sidebar toggled */ }
     };
     this.uiStateController = new UIStateController(this.containerEl, uiStateEvents, this);
-    this.uiStateController.setOpenSettingsCallback(() => {
-      void this.openChatSettingsModal();
+    this.uiStateController.setOpenProviderSettingsCallback(() => {
+      this.openProviderSettings();
     });
     this.streamingController = new StreamingController(this.containerEl, this.app, this);
     this.nexusLoadingController = new NexusLoadingController(this.containerEl);
@@ -609,8 +690,28 @@ export class ChatView extends ItemView {
       },
       (messageId: string, alternativeIndex: number) => {
         void this.branchViewCoordinator.handleBranchSwitchedByIndex(messageId, alternativeIndex);
-      }
+      },
+      this // Component for registerDomEvent (scroll tracking)
     );
+
+    this.register(this.messageDisplay.connectRuntime(this.chatService.turnStore, messageId => this.streamingController.beginNewTextRun(messageId)));
+    const reportedSaves = new Set<string>();
+    this.register(this.chatService.turnStore.subscribe(turn => {
+      if (turn.saveState !== 'failed' || reportedSaves.has(turn.generationId)) return;
+      reportedSaves.add(turn.generationId);
+      // Leave generated content visible. Retrying this action only repeats storage.
+      const fragment = createFragment();
+      fragment.appendText('Response not saved. ');
+      const retry = fragment.createEl('button', { text: 'Retry save' });
+      const notice = new Notice(fragment, 0);
+      this.registerDomEvent(retry, 'click', () => {
+        retry.disabled = true;
+        void this.chatService.retryResponseSave(turn.generationId).then(() => notice.hide()).catch(error => {
+          retry.disabled = false;
+          new Notice(error instanceof Error ? error.message : 'Could not save response');
+        });
+      });
+    }));
 
     this.toolStatusBar = new ToolStatusBar(
       this.layoutElements.toolStatusBarContainer,
@@ -626,7 +727,7 @@ export class ChatView extends ItemView {
       this
     );
 
-    this.toolStatusBarController = new ToolStatusBarController(this.toolStatusBar, this.streamingController, this);
+    this.toolStatusBarController = new ToolStatusBarController(this.toolStatusBar, () => this.chatService.turnStore.activeMessageId(this.conversationManager.getCurrentConversation()?.id), this);
 
     // Wire the colocated tool status label resolver. The resolver routes
     // `technicalName` → owning tool → `getStatusLabel()` override, with a
@@ -652,17 +753,34 @@ export class ChatView extends ItemView {
 
     this.chatInput = new ChatInput(
       this.layoutElements.inputContainer,
-      (message, enhancement, metadata) => {
-        void this.sendCoordinator.handleSendMessage(message, enhancement, metadata);
-      },
+      (message, enhancement, metadata) => this.sendCoordinator.handleSendMessage(message, enhancement, metadata),
       () => this.messageManager.getIsLoading(),
       this.app,
       () => {
         this.sendCoordinator.handleStopGeneration();
       },
       () => this.conversationManager.getCurrentConversation() !== null,
-      this // Pass Component for registerDomEvent
+      this, // Pass Component for registerDomEvent
+      () => this.liveVoiceController?.stop(),
+      () => this.getEffectiveVoiceLLMSettings()
     );
+
+    this.liveVoiceController = new ChatLiveVoiceController({
+      app: this.app,
+      chatInput: this.chatInput,
+      toolStatusBar: this.toolStatusBar,
+      liveVoiceButton: this.layoutElements.liveVoiceButton,
+      getHasConversation: () => this.conversationManager.getCurrentConversation() !== null,
+      getLLMSettings: () => this.getEffectiveVoiceLLMSettings(),
+      getAppsSettings: () => getNexusPlugin<NexusPlugin>(this.app)?.settings?.settings?.apps,
+      getConversationContext: () => new LiveVoiceContextBuilder().build(this.conversationManager.getCurrentConversation()),
+      onTranscriptMessage: (role, content) => {
+        void this.appendLiveVoiceTranscriptMessage(role, content);
+      },
+      onComposedUserTurn: (content) => this.sendComposedLiveVoiceTurn(content),
+      onAbortComposedTurn: () => this.messageManager.interruptCurrentGeneration(),
+      component: this,
+    });
 
     // Update conversation list if conversations were already loaded
     const conversations = this.conversationManager.getConversations();
@@ -721,6 +839,14 @@ export class ChatView extends ItemView {
         }
       })
     );
+
+    // A provider save can change the selected model's window, e.g. an
+    // OpenAI-compatible model raised from its 4,096 fallback.
+    this.registerEvent(LLMSettingsNotifier.onSettingsChanged(() => {
+      void this.modelAgentManager.followModelWindowChange()
+        .then(() => this.updateContextProgress())
+        .catch(error => console.error('[ChatView] Failed to refresh the model window:', error));
+    }));
 
     // Refresh conversation list / active conversation when Obsidian Sync
     // lands JSONL updates from another device. The adapter has already
@@ -830,6 +956,12 @@ export class ChatView extends ItemView {
     modal.open();
   }
 
+  private getEffectiveVoiceLLMSettings() {
+    const plugin = getNexusPlugin<NexusPlugin>(this.app);
+    const llmSettings = plugin?.settings?.settings?.llmProviders ?? null;
+    return this.modelAgentManager.applyChatVoiceOverrides(llmSettings);
+  }
+
   /**
    * Load initial data
    */
@@ -853,27 +985,108 @@ export class ChatView extends ItemView {
     this.messageDisplay.addAIMessage(message);
   }
 
+  private async appendLiveVoiceTranscriptMessage(role: 'user' | 'assistant', content: string): Promise<void> {
+    const normalizedContent = content.replace(/\s+/g, ' ').trim();
+    if (!normalizedContent) {
+      return;
+    }
+
+    const conversation = this.conversationManager.getCurrentConversation();
+    if (!conversation) {
+      return;
+    }
+
+    const message: ConversationMessage = {
+      id: generateUUID(),
+      role,
+      content: normalizedContent,
+      timestamp: Date.now(),
+      conversationId: conversation.id,
+      state: 'complete',
+      metadata: {
+        source: 'liveVoice',
+      },
+    };
+
+    const result = await this.chatService.addMessage({
+      conversationId: conversation.id,
+      role,
+      content: normalizedContent,
+      id: message.id,
+      metadata: message.metadata,
+    });
+
+    if (!result.success) {
+      console.error('[ChatView] Failed to append live voice transcript:', result.error);
+      this.toolStatusBar.pushLiveVoiceStatus(result.error || 'Failed to append live voice transcript.', 'failed');
+      return;
+    }
+
+    const updatedConversation: ConversationData = {
+      ...conversation,
+      messages: [...conversation.messages, message],
+      updated: Date.now(),
+    };
+    this.conversationManager.updateCurrentConversation(updatedConversation);
+    this.messageDisplay.setConversation(updatedConversation);
+    void this.updateContextProgress();
+  }
+
+  private async sendComposedLiveVoiceTurn(content: string): Promise<string> {
+    const conversation = this.conversationManager.getCurrentConversation();
+    if (!conversation) {
+      throw new Error('Select or create a conversation to use live voice.');
+    }
+
+    const existingMessageIds = new Set(conversation.messages.map(message => message.id));
+    await this.sendCoordinator.handleSendMessage(content);
+
+    const updatedConversation = this.conversationManager.getCurrentConversation();
+    if (!updatedConversation || updatedConversation.id !== conversation.id) {
+      throw new Error('The active conversation changed during the live voice response.');
+    }
+
+    const assistantMessage = [...updatedConversation.messages]
+      .reverse()
+      .find(message => message.role === 'assistant' && !existingMessageIds.has(message.id));
+    const assistantText = assistantMessage?.content?.replace(/\s+/g, ' ').trim();
+    if (!assistantText) {
+      throw new Error('The chat model did not produce a voice response.');
+    }
+
+    return assistantText;
+  }
+
   private handleStreamingUpdate(messageId: string, content: string, isComplete: boolean, isIncremental?: boolean): void {
     if (isIncremental) {
       this.streamingController.updateStreamingChunk(messageId, content);
+      // Keep the growing answer in view unless the reader has scrolled up
+      this.messageDisplay.followNewOutput();
     } else if (isComplete) {
       this.streamingController.finalizeStreaming(messageId, content);
       this.messageDisplay.updateMessageContent(messageId, content);
       this.toolEventCoordinator.clearToolNameCache();
     } else {
+      // NOTE: no producer currently emits (isComplete=false, isIncremental=false)
+      // — deltas auto-start the parser via updateStreamingChunk. Do NOT hang
+      // per-turn setup off this branch (the tool ticker's re-subscribe once
+      // lived here and silently never ran); turn brackets belong in
+      // handleLoadingStateChanged.
       this.streamingController.startStreaming(messageId);
       this.streamingController.updateStreamingChunk(messageId, content);
-      this.toolEventCoordinator.ensureListening();
     }
   }
 
   private handleConversationUpdated(conversation: ConversationData | null): void {
+    if (this.isClosing) return;
     if (!conversation) {
       // Null signals a forced UI refresh (e.g., subagent completion)
       this.updateChatTitle();
       void this.updateContextProgress();
       return;
     }
+    // Abort cleanup from the previous chat must not switch the reader back.
+    if (this.conversationManager.getCurrentConversation()?.id !== conversation.id) return;
     this.conversationManager.updateCurrentConversation(conversation);
     this.messageDisplay.setConversation(conversation);
     this.updateChatTitle();
@@ -881,7 +1094,42 @@ export class ChatView extends ItemView {
     void this.updateContextProgress();
   }
 
+  /** Show "Google AI is overloaded. Retrying 2/4…" on the status line while a retry waits. */
+  private handleProviderRetrying(messageId: string, notice: OverloadRetryNotice | null): void {
+    if (notice) {
+      this.showingRetryNotice = true;
+      this.toolStatusBarController?.pushStatus(messageId, {
+        text: describeOverloadRetry(notice.provider, notice.retry, notice.maxRetries),
+        state: 'present'
+      });
+    } else if (this.showingRetryNotice) {
+      this.showingRetryNotice = false;
+      this.toolStatusBar?.clearStatus();
+    }
+  }
+
   private handleLoadingStateChanged(loading: boolean): void {
+    // Tool status subscriptions cover every send/retry/abort path.
+    if (loading) {
+      // A new turn supersedes the last turn's error (shown until dismissed).
+      this.uiStateController.clearError();
+      // Re-arm the tool ticker for THIS turn. The previous turn's completion
+      // unsubscribed the ToolEventCoordinator from the state machine
+      // (clearToolNameCache), and the old re-subscribe lived in a streaming
+      // branch that never fires — so from the second turn on, no tool status
+      // ever reached the bar. This bracket fires for every generation path
+      // (send, retry, alternative), making the subscription unconditional.
+      this.toolEventCoordinator.beginTurn();
+    } else {
+      // Retries ran out or the turn ended some other way: drop a stale "Retrying" line.
+      this.handleProviderRetrying('', null);
+      this.subagentIntegration.flushPendingRefresh();
+      // Uniform teardown: MessageManager's finally block funnels completion,
+      // abort AND error through here, so an errored turn (which never emits
+      // isComplete) can no longer leave a stale "Running…" label behind.
+      this.toolEventCoordinator.clearToolNameCache();
+    }
+
     if (this.chatInput) {
       if (loading) {
         this.chatInput.setPreSendCompacting(false);
@@ -924,7 +1172,20 @@ export class ChatView extends ItemView {
     }, this).open();
   }
 
+  /** The no-provider welcome sends the user to Settings → Nexus → Providers. */
+  private openProviderSettings(): void {
+    const plugin = getNexusPlugin<NexusPlugin>(this.app);
+    if (!plugin?.openNexusSettings({ tab: 'providers' })) {
+      new Notice('Could not open settings. Add a provider in the Nexus settings.');
+    }
+  }
+
   private async ensurePreservationServiceAndCompact(): Promise<void> {
+    await this.ensurePreservationService();
+    await this.sendCoordinator.compactCurrentConversation();
+  }
+
+  private async ensurePreservationService(): Promise<void> {
     // Lazy-init preservationService if subagent infrastructure hasn't loaded yet.
     // This decouples compaction from the subagent init path so the compact button
     // always works, even before subagent setup completes.
@@ -952,7 +1213,7 @@ export class ChatView extends ItemView {
                 const name = typeof call.name === 'string' ? call.name : '';
                 return { ...call, name: name.includes('_') ? name : `memoryManager_${name}` };
               });
-              return executor.executeToolCalls(mapped as never, context as never);
+              return executor.executeToolCalls(mapped as never, context);
             },
           });
         }
@@ -960,7 +1221,6 @@ export class ChatView extends ItemView {
         console.warn('[ChatView] Failed to lazy-init preservationService:', error);
       }
     }
-    await this.sendCoordinator.compactCurrentConversation();
   }
 
   private async handleOpenAgentStatus(): Promise<void> {
@@ -1035,6 +1295,8 @@ export class ChatView extends ItemView {
     }
     this.conversationList?.cleanup();
     this.messageDisplay?.cleanup();
+    this.liveVoiceController?.cleanup();
+    this.liveVoiceController = null;
     this.chatInput?.cleanup();
     this.toolStatusBar?.cleanup();
     this.uiStateController?.cleanup();

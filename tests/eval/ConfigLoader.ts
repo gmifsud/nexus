@@ -10,6 +10,9 @@ import * as path from 'path';
 import { parse as parseYaml } from 'yaml';
 import type { EvalConfig, ProviderConfig } from './types';
 
+// Local providers run against a keyless localhost OpenAI-compatible endpoint.
+const KEYLESS_LOCAL_PROVIDERS = new Set(['ollama', 'lmstudio']);
+
 const PROVIDER_API_KEY_ENV: Record<string, string> = {
   anthropic: 'ANTHROPIC_API_KEY',
   google: 'GOOGLE_API_KEY',
@@ -23,6 +26,7 @@ const PROVIDER_API_KEY_ENV: Record<string, string> = {
 
 const DEFAULT_CONFIG: EvalConfig = {
   mode: 'mock',
+  schemaVersion: 'latest',
   testVaultPath: 'tests/eval/test-vault/',
   providers: {
     openrouter: {
@@ -83,12 +87,14 @@ function applyEnvOverrides(config: EvalConfig): EvalConfig {
   const scenariosOverride = getEnv('EVAL_SCENARIOS');
   const toolSetOverride = getEnv('EVAL_TOOL_SET');
   const scenarioNamesOverride = getListEnv('EVAL_SCENARIO_NAMES');
+  const schemaVersionOverride = getEnv('EVAL_SCHEMA_VERSION');
 
   return {
     ...config,
     mode: modeOverride === 'mock' || modeOverride === 'live'
       ? modeOverride
       : config.mode,
+    schemaVersion: schemaVersionOverride || config.schemaVersion,
     providers: targets ?? config.providers,
     defaults: applyDefaultEnvOverrides(config.defaults),
     scenarios: scenariosOverride || config.scenarios,
@@ -100,8 +106,13 @@ function applyEnvOverrides(config: EvalConfig): EvalConfig {
 }
 
 function applyDefaultEnvOverrides(defaults: EvalConfig['defaults']): EvalConfig['defaults'] {
+  const maxTokens = getEnv('EVAL_MAX_TOKENS') ?? defaults.maxTokens;
+  const maxToolIterations = getEnv('EVAL_MAX_TOOL_ITERATIONS') ?? defaults.maxToolIterations;
   return {
     ...defaults,
+    maxTokens: positiveInteger(maxTokens, 'maxTokens'),
+    maxToolIterations: positiveInteger(maxToolIterations, 'maxToolIterations'),
+    temperature: getNumberEnv('EVAL_TEMP') ?? defaults.temperature,
     maxRetries: getNumberEnv('EVAL_MAX_RETRIES') ?? defaults.maxRetries,
     retryDelayMs: getNumberEnv('EVAL_RETRY_DELAY_MS') ?? defaults.retryDelayMs,
     retryBackoffMultiplier: getNumberEnv('EVAL_RETRY_BACKOFF_MULTIPLIER')
@@ -109,6 +120,15 @@ function applyDefaultEnvOverrides(defaults: EvalConfig['defaults']): EvalConfig[
     retryMaxDelayMs: getNumberEnv('EVAL_RETRY_MAX_DELAY_MS') ?? defaults.retryMaxDelayMs,
     timeout: getNumberEnv('EVAL_TIMEOUT_MS') ?? defaults.timeout,
   };
+}
+
+function positiveInteger(value: unknown, name: string): number | undefined {
+  if (value === undefined) return undefined;
+  const number = typeof value === 'string' ? Number(value) : value;
+  if (typeof number !== 'number' || !Number.isSafeInteger(number) || number <= 0) {
+    throw new Error(`Eval ${name} must be a positive integer`);
+  }
+  return number;
 }
 
 function getEvalTargets(config: EvalConfig): Record<string, ProviderConfig> | null {
@@ -194,6 +214,7 @@ function isScenarioToolSet(value: string | undefined): value is NonNullable<Eval
 function mergeWithDefaults(partial: Partial<EvalConfig>): EvalConfig {
   return {
     mode: partial.mode ?? DEFAULT_CONFIG.mode,
+    schemaVersion: partial.schemaVersion ?? DEFAULT_CONFIG.schemaVersion,
     testVaultPath: partial.testVaultPath ?? DEFAULT_CONFIG.testVaultPath,
     providers: partial.providers ?? DEFAULT_CONFIG.providers,
     defaults: {
@@ -284,6 +305,13 @@ export function getEnabledProviders(
 
   for (const [id, providerConfig] of Object.entries(config.providers)) {
     if (!providerConfig.enabled) continue;
+
+    // Local providers (Ollama, LM Studio) run keyless against a localhost
+    // OpenAI-compatible endpoint — they have no API key to resolve.
+    if (KEYLESS_LOCAL_PROVIDERS.has(id)) {
+      result.push({ id, apiKey: '', models: providerConfig.models });
+      continue;
+    }
 
     const apiKey = resolveApiKey(providerConfig.apiKeyEnv);
     if (!apiKey) {

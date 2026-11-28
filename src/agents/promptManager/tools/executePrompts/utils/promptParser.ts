@@ -84,8 +84,8 @@ export class PromptParser {
         errors.push(`${prefix}: savePath must be relative to vault root`);
       }
 
-      if (imageConfig.provider && !['google', 'openrouter'].includes(imageConfig.provider)) {
-        errors.push(`${prefix}: provider must be 'google' or 'openrouter'`);
+      if (imageConfig.provider && !['google', 'openrouter', 'openai'].includes(imageConfig.provider)) {
+        errors.push(`${prefix}: provider must be 'google', 'openrouter' or 'openai'`);
       }
 
     }
@@ -172,7 +172,13 @@ export class PromptParser {
           model: imageRequest.model, // Resolved by generateImage.resolveDefaults() at execution time
           aspectRatio: imageRequest.aspectRatio,
           savePath: imageRequest.savePath,
-          referenceImages: imageRequest.referenceImages
+          referenceImages: imageRequest.referenceImages,
+          imageSize: imageRequest.imageSize,
+          complexity: imageRequest.complexity,
+          outputFormat: imageRequest.outputFormat,
+          frameCount: imageRequest.frameCount,
+          frameDurationMs: imageRequest.frameDurationMs,
+          markupImage: imageRequest.markupImage
         };
         return imageConfig;
       }

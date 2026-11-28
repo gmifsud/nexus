@@ -25,14 +25,24 @@ import type {
   AgentStatusItem,
   BranchState,
   QueuedMessage,
-  SubagentToolCall,
   ToolSchemaInfo,
 } from '../../types/branch/BranchTypes';
 import type { BranchService } from './BranchService';
 import type { MessageQueueService } from './MessageQueueService';
 import type { DirectToolExecutor } from './DirectToolExecutor';
 import { formatWorkspaceDataForPrompt } from '../../utils/WorkspaceDataFormatter';
-import { isPerplexityProvider } from '../llm/utils/ToolSchemaSupport';
+import { isTextOnlyProvider } from '../llm/utils/ToolSchemaSupport';
+import type { ChatRuntimeEvent } from '../llm/runtime/ChatRuntimeEvent';
+import type { ThinkingEffort } from '../../types/llm/ProviderTypes';
+import {
+  fitInheritedContext,
+  formatOmittedContextLine,
+  type InheritedContextItem
+} from './subagentContextBudget';
+import {
+  createInitialChatTurnState,
+  reduceChatTurn,
+} from '../llm/runtime/ChatTurnReducer';
 
 export interface SubagentExecutorDependencies {
   branchService: BranchService;
@@ -48,13 +58,13 @@ export interface SubagentExecutorDependencies {
       abortSignal?: AbortSignal;
       workspaceId?: string;
       sessionId?: string;
+      operationOrigin?: import('../../types/tools/ToolOperationTypes').ToolExecutionOrigin;
+      operationScopeId?: string;
+      enableThinking?: boolean;
+      thinkingEffort?: ThinkingEffort;
+      temperature?: number;
     }
-  ) => AsyncGenerator<{
-    chunk: string;
-    complete: boolean;
-    toolCalls?: SubagentToolCall[];
-    reasoning?: string;
-  }, void, unknown>;
+  ) => AsyncGenerator<ChatRuntimeEvent, void, unknown>;
   // Tool list service for pre-fetching schemas
   getToolSchemas?: (agentName: string, toolSlugs: string[]) => Promise<ToolSchemaInfo[]>;
 }
@@ -258,15 +268,18 @@ export class SubagentExecutor {
 
     // 2. Read context files if provided (inherited from parent + tool params)
     // These go into the SYSTEM PROMPT so the subagent has full context
-    let contextFilesContent = '';
-    if (params.contextFiles?.length) {
-      contextFilesContent = await this.readContextFiles(params.contextFiles);
-    }
+    const contextFiles = params.contextFiles?.length
+      ? await this.readContextFiles(params.contextFiles)
+      : [];
 
-    // 3. Build system prompt WITH tool schemas + context files included
-    const systemPrompt = this.buildSystemPrompt(params, toolSchemasText, contextFilesContent);
+    // 3. Fit the inherited context (workspace data, then files) into the
+    // subagent's context window, dropping whole items that do not fit.
+    const inheritedContext = this.assembleInheritedContext(params, contextFiles);
 
-    // 4. Build initial user message (just task + any additional context string)
+    // 4. Build system prompt WITH tool schemas + inherited context included
+    const systemPrompt = this.buildSystemPrompt(params, toolSchemasText, inheritedContext);
+
+    // 5. Build initial user message (just task + any additional context string)
     const initialMessage = this.buildInitialMessage(params.task, params.context || '');
 
     // 5. Add initial messages to branch
@@ -321,12 +334,21 @@ export class SubagentExecutor {
       throw new Error('Branch not found');
     }
 
-    // Generate response - streaming handles tool pingpong automatically
+    // Generate response - streaming handles tool pingpong automatically.
+    //
+    // A subagent branch IS a conversation, and it is inspectable like any other,
+    // so it accumulates its turn through the same reducer the main chat uses
+    // rather than hand-rolling the arithmetic. That is what gives a subagent
+    // transcript merged tool snapshots and positioned thinking segments instead
+    // of one flat blob of reasoning.
+    let turnState = createInitialChatTurnState();
     let responseContent = '';
-    let toolCalls: SubagentToolCall[] | undefined;
+    let toolCalls: ToolCall[] | undefined;
     let reasoning = '';
+    let reasoningSegments: ChatMessage['reasoningSegments'];
     let toolIterations = 0;
     let lastToolUsed: string | undefined;
+    let sawTerminalEvent = false;
 
     const streamMessages = branchInfo.branch.messages;
 
@@ -354,12 +376,17 @@ export class SubagentExecutor {
     // Store in map so UI can access when navigating to this branch
     this.streamingBranchMessages.set(branchId, inMemoryMessages);
 
-    for await (const chunk of this.dependencies.streamingGenerator(streamMessages, {
+    for await (const event of this.dependencies.streamingGenerator(streamMessages, {
       abortSignal,
       workspaceId: params.workspaceId,
       sessionId: params.sessionId,
       provider: params.provider,
       model: params.model,
+      enableThinking: params.thinkingEnabled,
+      thinkingEffort: params.thinkingEffort,
+      temperature: params.temperature,
+      operationOrigin: 'subagent',
+      operationScopeId: branchId,
     })) {
       // Check abort during streaming
       if (abortSignal.aborted) {
@@ -376,61 +403,93 @@ export class SubagentExecutor {
         };
       }
 
-      responseContent += chunk.chunk;
-      if (chunk.toolCalls) {
-        // These are ALREADY-EXECUTED tool calls (with results)
-        // They accumulate across all pingpong iterations
-        toolCalls = chunk.toolCalls;
-        toolIterations = chunk.toolCalls.length; // Approximate iteration count
+      // This loop does not break on turn.completed -- it falls through to emit
+      // the final streaming update -- so stop folding once the turn has settled.
+      // Feeding the reducer a second terminal event is an error by design.
+      if (!turnState.terminalEvent) {
+        turnState = reduceChatTurn(turnState, event);
+        responseContent = turnState.content;
+        reasoning = turnState.reasoning.text;
+        reasoningSegments = turnState.reasoning.segments.length > 0
+          ? turnState.reasoning.segments
+          : undefined;
+        toolCalls = turnState.toolCalls.length > 0 ? turnState.toolCalls : undefined;
+      }
+
+      let incrementalText = '';
+      let isComplete = false;
+
+      if (event.type === 'assistant.delta') {
+        incrementalText = event.text;
+      }
+      if (event.type === 'tool.snapshot') {
+        // These are ALREADY-EXECUTED tool calls (with results). The reducer
+        // merges successive snapshots by stable id, so the count is the number
+        // of distinct calls rather than the size of the latest snapshot.
+        toolIterations = turnState.toolCalls.length; // Approximate iteration count
 
         // Track the last tool used for UI display
-        const latestTool = chunk.toolCalls[chunk.toolCalls.length - 1];
+        const latestTool = turnState.toolCalls[turnState.toolCalls.length - 1];
         if (latestTool?.function?.name) {
           lastToolUsed = latestTool.function.name;
           this.updateStatus(subagentId, { iterations: toolIterations, lastToolUsed });
         }
       }
-      if (chunk.reasoning) {
-        reasoning += chunk.reasoning;
+      if (event.type === 'turn.failed') {
+        throw new Error(event.error.message);
+      }
+      if (event.type === 'turn.aborted') {
+        await this.dependencies.branchService.updateBranchState(branchId, 'cancelled', toolIterations);
+        this.streamingBranchMessages.delete(branchId);
+        return {
+          success: false,
+          content: responseContent,
+          branchId,
+          conversationId: params.parentConversationId,
+          iterations: toolIterations,
+          error: event.reason || 'Cancelled by user',
+        };
+      }
+      if (event.type === 'turn.completed') {
+        isComplete = true;
+        sawTerminalEvent = true;
       }
 
       // Update IN-MEMORY message (like parent chat does) - NO storage writes during streaming
-      const convertedToolCalls: ToolCall[] | undefined = toolCalls?.map(tc => ({
-        ...tc,
-        type: 'function' as const,
-      }));
       streamingAssistantMessage.content = responseContent;
-      streamingAssistantMessage.toolCalls = convertedToolCalls;
+      streamingAssistantMessage.toolCalls = toolCalls;
       streamingAssistantMessage.reasoning = reasoning || undefined;
+      streamingAssistantMessage.reasoningSegments = reasoningSegments;
 
       // Emit tool calls event - SAME as parent chat does
       // This allows ToolEventCoordinator to dynamically create/update tool bubbles
-      if (convertedToolCalls && convertedToolCalls.length > 0) {
-        this.events.onToolCallsDetected?.(branchId, assistantMessageId, convertedToolCalls);
+      if (toolCalls && toolCalls.length > 0) {
+        this.events.onToolCallsDetected?.(branchId, assistantMessageId, toolCalls);
       }
 
       // Emit progress
       this.events.onSubagentProgress?.(subagentId, responseContent, toolIterations);
 
-      // Emit INCREMENTAL chunk (like parent chat) - chunk.chunk is already the new piece
-      // This allows StreamingController to append efficiently without re-rendering
+      // Emit only the new assistant delta so StreamingController can append
+      // efficiently without re-rendering the accumulated response.
       this.events.onStreamingUpdate?.(
         branchId,
         assistantMessageId,
-        chunk.chunk,  // Just the NEW chunk, not full content
-        chunk.complete,
+        incrementalText,
+        isComplete,
         responseContent  // Full content for finalization
       );
+    }
+
+    if (!sawTerminalEvent) {
+      throw new Error('Subagent runtime stream ended without a terminal turn event.');
     }
 
     // Update status with final count
     this.updateStatus(subagentId, { iterations: toolIterations || 1, lastToolUsed });
 
     // Convert tool calls for storage
-    const finalToolCalls: ToolCall[] | undefined = toolCalls?.map(tc => ({
-      ...tc,
-      type: 'function' as const,
-    }));
+    const finalToolCalls = toolCalls;
 
     // Update the placeholder message in storage with final content
     await this.dependencies.branchService.updateMessageInBranch(branchId, assistantMessageId, {
@@ -438,6 +497,7 @@ export class SubagentExecutor {
       state: 'complete',
       toolCalls: finalToolCalls,
       reasoning: reasoning || undefined,
+      reasoningSegments,
     });
 
     // Streaming completed = LLM is done (all tool calls already handled internally)
@@ -456,19 +516,46 @@ export class SubagentExecutor {
   }
 
   /**
+   * Decide which inherited context goes into the subagent's system prompt.
+   * Without a context window everything is kept, as before.
+   */
+  private assembleInheritedContext(
+    params: SubagentParams,
+    contextFiles: InheritedContextItem[]
+  ): { workspaceContext?: string; contextFilesContent?: string; omittedLine?: string } {
+    const items: InheritedContextItem[] = [];
+    const workspaceText = params.workspaceData ? this.formatWorkspaceData(params.workspaceData) : '';
+    const workspaceItem: InheritedContextItem | null = workspaceText
+      ? { label: 'workspace context', text: workspaceText }
+      : null;
+    if (workspaceItem) items.push(workspaceItem);
+    items.push(...contextFiles);
+
+    const fitted = fitInheritedContext(items, params.contextWindow);
+    const includedFiles = fitted.included.filter(item => item !== workspaceItem);
+    return {
+      workspaceContext: workspaceItem && fitted.included.includes(workspaceItem) ? workspaceItem.text : undefined,
+      contextFilesContent: includedFiles.length > 0 ? includedFiles.map(item => item.text).join('\n\n') : undefined,
+      omittedLine: fitted.omitted.length > 0 && params.contextWindow !== undefined
+        ? formatOmittedContextLine(fitted.omitted, params.contextWindow)
+        : undefined
+    };
+  }
+
+  /**
    * Build system prompt for subagent
    * @param params Subagent parameters
    * @param toolSchemas Pre-fetched tool schemas to include (optional)
-   * @param contextFilesContent Content from context files to include (optional)
+   * @param inherited Workspace context, context files and the omitted-items line, already budgeted
    */
   private buildSystemPrompt(
     params: SubagentParams,
     toolSchemas?: string,
-    contextFilesContent?: string
+    inherited: { workspaceContext?: string; contextFilesContent?: string; omittedLine?: string } = {}
   ): string {
     // Determine if tools were pre-loaded by parent
     const hasPreloadedTools = toolSchemas && toolSchemas.length > 0;
-    const toolsUnavailable = isPerplexityProvider(params.provider);
+    const toolsUnavailable = isTextOnlyProvider(params.provider);
 
     // Start with inherited agent prompt if available
     const promptParts: string[] = [];
@@ -495,7 +582,7 @@ ${params.task}
 1. **NEVER ask questions or seek clarification** - You are autonomous. Make reasonable assumptions and proceed.
 
 2. **${toolsUnavailable ? 'Do not attempt Nexus tool calls' : 'ALWAYS use tools'}** - ${toolsUnavailable
-    ? 'The selected Perplexity model cannot execute Nexus tools in subagent mode. Work in text only and clearly report any tool-dependent step you could not perform.'
+    ? 'The selected provider is text-completion only and cannot execute Nexus tools in subagent mode. Work in text only and clearly report any tool-dependent step you could not perform.'
     : 'Your first response MUST include tool calls.'}
 
 3. **Text-only response = Task complete** - Only respond with plain text (no tool calls) when you have FINISHED the task and are reporting results.
@@ -504,17 +591,16 @@ ${params.task}
 
 5. **Use thinking/reasoning internally** - Deliberate in your thinking, not in your text output.`);
 
-    // 3. Add workspace context if available
-    if (params.workspaceData) {
-      const workspaceContext = this.formatWorkspaceData(params.workspaceData);
-      if (workspaceContext) {
-        promptParts.push(`## Workspace Context\n${workspaceContext}`);
-      }
+    // 3. Add workspace context if available (and within the context budget)
+    if (inherited.workspaceContext) {
+      promptParts.push(`## Workspace Context\n${inherited.workspaceContext}`);
     }
 
     // 4. Add context files content if available (from parent's notes + tool params)
-    if (contextFilesContent) {
-      promptParts.push(`## Reference Files\nThe following files have been provided as context:\n\n${contextFilesContent}`);
+    if (inherited.contextFilesContent) {
+      promptParts.push(`## Reference Files\nThe following files have been provided as context:\n\n${inherited.contextFilesContent}${inherited.omittedLine ? `\n\n${inherited.omittedLine}` : ''}`);
+    } else if (inherited.omittedLine) {
+      promptParts.push(`## Reference Files\n${inherited.omittedLine}`);
     }
 
     // 5. Add tool section based on whether tools were pre-loaded
@@ -623,8 +709,8 @@ BEGIN - Start by calling getTools to discover available tools.`);
   /**
    * Read context files
    */
-  private async readContextFiles(files: string[]): Promise<string> {
-    const contents: string[] = [];
+  private async readContextFiles(files: string[]): Promise<InheritedContextItem[]> {
+    const contents: InheritedContextItem[] = [];
 
     for (const file of files) {
       try {
@@ -638,16 +724,16 @@ BEGIN - Start by calling getTools to discover available tools.`);
         const result = results[0];
 
         if (result?.success && (result.result as { content?: string })?.content) {
-          contents.push(`--- ${file} ---\n${(result.result as { content: string }).content}`);
+          contents.push({ label: file, text: `--- ${file} ---\n${(result.result as { content: string }).content}` });
         } else {
-          contents.push(`--- ${file} --- (failed to read)`);
+          contents.push({ label: file, text: `--- ${file} --- (failed to read)` });
         }
       } catch {
-        contents.push(`--- ${file} --- (error reading file)`);
+        contents.push({ label: file, text: `--- ${file} --- (error reading file)` });
       }
     }
 
-    return contents.join('\n\n');
+    return contents;
   }
 
   /**

@@ -36,6 +36,10 @@ interface BranchMessageCreateParams {
   id?: string;
   toolCalls?: ToolCall[];
   metadata?: Record<string, unknown>;
+  usage?: ConversationMessage['usage'];
+  cost?: ConversationMessage['cost'];
+  provider?: string;
+  model?: string;
 }
 
 interface BranchMessageUpdateParams {
@@ -43,6 +47,7 @@ interface BranchMessageUpdateParams {
   state?: 'draft' | 'streaming' | 'complete' | 'aborted' | 'invalid';
   toolCalls?: ToolCall[];
   reasoning?: string;
+  reasoningSegments?: ConversationMessage['reasoningSegments'];
   metadata?: Record<string, unknown>;
 }
 
@@ -217,6 +222,10 @@ export class BranchManager {
       content: message.content || '',
       toolCalls: message.toolCalls,
       metadata: message.metadata,
+      usage: message.usage,
+      cost: message.cost,
+      provider: message.provider,
+      model: message.model,
     });
 
     if (result && !result.success) {
@@ -231,6 +240,7 @@ export class BranchManager {
     const updates: BranchMessageUpdateParams = {
       state,
       reasoning: message.reasoning,
+      reasoningSegments: message.reasoningSegments,
     };
 
     if (message.toolCalls) {
@@ -418,6 +428,22 @@ export class BranchManager {
       return undefined;
     }
     return message.reasoning;
+  }
+
+  /**
+   * Get the currently active message's reasoning segments
+   */
+  getActiveMessageReasoningSegments(
+    message: ConversationMessage
+  ): ConversationMessage['reasoningSegments'] {
+    const branch = this.getActiveBranch(message);
+    if (branch) {
+      if (branch.messages.length > 0) {
+        return branch.messages[branch.messages.length - 1].reasoningSegments;
+      }
+      return undefined;
+    }
+    return message.reasoningSegments;
   }
 
   /**

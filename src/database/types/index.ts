@@ -15,6 +15,9 @@ export type {
   WorkspaceResult,
   ListWorkspacesParameters,
   ListWorkspacesResult,
+  SearchWorkspacesParameters,
+  SearchWorkspacesResult,
+  SearchWorkspacesMatch,
   CreateWorkspaceParameters,
   CreateWorkspaceResult,
   EditWorkspaceParameters,
@@ -43,7 +46,9 @@ export type {
   TraceInputMetadata,
   TraceOutcomeMetadata,
   TraceLegacyMetadata,
-  LegacyWorkspaceTraceMetadata
+  LegacyWorkspaceTraceMetadata,
+  RetrievalCandidate,
+  RetrievalOutcomeMetadata
 } from './memory/MemoryTypes';
 
 // Cache types

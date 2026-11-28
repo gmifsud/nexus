@@ -7,7 +7,14 @@ import {
   ArchivePromptTool,
   ListModelsTool,
   ExecutePromptsTool,
+  GenerateAudioTool,
+  buildGenerateAudioDescription,
+  buildGenerateImageDescription,
+  buildGenerateVideoDescription,
   GenerateImageTool,
+  GenerateVideoTool,
+  ListVoicesTool,
+  CheckGeneratedArtifactTool,
   SubagentTool,
 } from './tools';
 import type { SubagentExecutor } from '../../services/chat/SubagentExecutor';
@@ -21,8 +28,11 @@ import { AgentManager } from '../../services/AgentManager';
 import { UsageTracker } from '../../services/UsageTracker';
 import { App, Vault, EventRef } from 'obsidian';
 import { LLMSettingsNotifier } from '../../services/llm/LLMSettingsNotifier';
+import { getConfiguredImageProviders } from '../../services/llm/imageModelCapabilities';
+import { listConfiguredSpeechProviders } from '../../services/llm/types/SpeechTypes';
 import { LLMProviderSettings } from '../../types';
 import type { MigratableDatabase } from '../../database/schema/SchemaMigrator';
+import { resolveVaultRoot } from '../../database/storage/VaultRootResolver';
 
 /**
  * PromptManager Agent for custom prompt operations
@@ -69,14 +79,25 @@ export class PromptManagerAgent extends BaseAgent {
   private readonly vault: Vault;
 
   /**
+   * Settings manager for provider/app-backed generation defaults
+   */
+  private readonly settings: Settings;
+
+  /**
    * EventRef for settings change listener (Obsidian Events API)
    */
   private settingsEventRef: EventRef | null = null;
+  private appsEventRef: EventRef | null = null;
 
   /**
    * Subagent tool - stored for later executor wiring
    */
   private subagentTool: SubagentTool;
+
+  /**
+   * Prompt execution tool - stored so the chat view can supply its subagent settings
+   */
+  private executePromptsTool: ExecutePromptsTool;
 
   /**
    * Create a new PromptManagerAgent with dependency injection
@@ -103,6 +124,7 @@ export class PromptManagerAgent extends BaseAgent {
     );
 
     // Store injected dependencies
+    this.settings = settings;
     this.providerManager = providerManager;
     this.parentAgentManager = parentAgentManager;
     this.usageTracker = usageTracker;
@@ -153,27 +175,77 @@ export class PromptManagerAgent extends BaseAgent {
     });
 
     // Register unified prompt execution tool (handles single and batch) - eager (complex dependencies)
-    this.registerTool(new ExecutePromptsTool(
+    this.executePromptsTool = new ExecutePromptsTool(
       this.app,
       this.providerManager.getLLMService(),
       this.providerManager,
       this.parentAgentManager,
       this.storageService
-    ));
+    );
+    this.registerTool(this.executePromptsTool);
 
-    // Register image generation tool only if Google or OpenRouter API keys are configured
+    // Register image generation tool only if an image-capable provider key is configured
     const llmProviders = settings.settings.llmProviders;
-    const hasGoogleKey = llmProviders?.providers?.google?.apiKey && llmProviders?.providers?.google?.enabled;
-    const hasOpenRouterKey = llmProviders?.providers?.openrouter?.apiKey && llmProviders?.providers?.openrouter?.enabled;
+    const imageProviders = getConfiguredImageProviders(llmProviders);
 
-    if (hasGoogleKey || hasOpenRouterKey) {
+    if (imageProviders.length > 0) {
       this.registerLazyTool({
         slug: 'generateImage', name: 'Generate Image',
-        description: 'Generate images using Google Nano Banana models (direct or via OpenRouter). Supports reference images for style/composition guidance.',
+        description: buildGenerateImageDescription(imageProviders),
         version: '2.1.0',
         factory: () => new GenerateImageTool({
           vault: this.vault,
           llmSettings: llmProviders
+        }),
+      });
+    }
+
+    if (this.shouldHaveGenerateAudio(llmProviders)) {
+      this.registerLazyTool({
+        slug: 'listVoices', name: 'List Voices',
+        description: 'List the voices a speech model takes, and which one is the default from Voice settings. Use before choosing a voice for generateAudio.',
+        version: '1.0.0',
+        factory: () => new ListVoicesTool({
+          llmSettings: this.settings.settings.llmProviders ?? null,
+          appsSettings: this.settings.settings.apps
+        }),
+      });
+      this.registerLazyTool({
+        slug: 'generateAudio', name: 'Generate Audio',
+        description: buildGenerateAudioDescription(llmProviders, settings.settings.apps),
+        version: '1.0.0',
+        factory: () => new GenerateAudioTool({
+          app: this.app,
+          vault: this.vault,
+          llmSettings: this.settings.settings.llmProviders ?? null,
+          appsSettings: this.settings.settings.apps
+        }),
+      });
+    }
+
+    if (this.shouldHaveGenerateVideo(llmProviders)) {
+      const artifactJobsPath = this.getArtifactJobsPath();
+      this.registerLazyTool({
+        slug: 'generateVideo', name: 'Generate Video',
+        description: buildGenerateVideoDescription(llmProviders),
+        version: '1.0.0',
+        factory: () => new GenerateVideoTool({
+          app: this.app,
+          vault: this.vault,
+          llmSettings: this.settings.settings.llmProviders ?? null,
+          artifactJobsPath,
+        }),
+      });
+
+      this.registerLazyTool({
+        slug: 'checkGeneratedArtifact', name: 'Check Generated Artifact',
+        description: 'Check a previously timed-out generated artifact job and save the completed output to its requested vault path.',
+        version: '1.0.0',
+        factory: () => new CheckGeneratedArtifactTool({
+          app: this.app,
+          vault: this.vault,
+          llmSettings: this.settings.settings.llmProviders ?? null,
+          artifactJobsPath,
         }),
       });
     }
@@ -187,6 +259,9 @@ export class PromptManagerAgent extends BaseAgent {
     this.settingsEventRef = LLMSettingsNotifier.onSettingsChanged((newSettings) => {
       this.handleSettingsChange(newSettings);
     });
+    this.appsEventRef = LLMSettingsNotifier.onAppsChanged(() => {
+      this.refreshGenerateAudio(this.settings.settings.llmProviders);
+    });
   }
 
   /**
@@ -194,10 +269,13 @@ export class PromptManagerAgent extends BaseAgent {
    * Dynamically registers/unregisters GenerateImageTool based on API key availability
    */
   private handleSettingsChange(settings: LLMProviderSettings): void {
-    const hasGoogleKey = settings.providers?.google?.apiKey && settings.providers?.google?.enabled;
-    const hasOpenRouterKey = settings.providers?.openrouter?.apiKey && settings.providers?.openrouter?.enabled;
-    const shouldHaveGenerateImage = hasGoogleKey || hasOpenRouterKey;
+    this.executePromptsTool.setImageSettings(settings);
+
+    const shouldHaveGenerateImage = getConfiguredImageProviders(settings).length > 0;
     const hasGenerateImage = this.hasTool('generateImage');
+    const shouldHaveGenerateVideo = this.shouldHaveGenerateVideo(settings);
+    const hasGenerateVideo = this.hasTool('generateVideo');
+    const hasCheckGeneratedArtifact = this.hasTool('checkGeneratedArtifact');
 
     if (shouldHaveGenerateImage && !hasGenerateImage) {
       // Register the tool - API key now available
@@ -216,6 +294,102 @@ export class PromptManagerAgent extends BaseAgent {
         llmSettings: settings
       }));
     }
+
+    this.refreshGenerateAudio(settings);
+
+    if (shouldHaveGenerateVideo && !hasGenerateVideo) {
+      const artifactJobsPath = this.getArtifactJobsPath();
+      this.registerTool(new GenerateVideoTool({
+        app: this.app,
+        vault: this.vault,
+        llmSettings: settings,
+        artifactJobsPath
+      }));
+    } else if (!shouldHaveGenerateVideo && hasGenerateVideo) {
+      this.unregisterTool('generateVideo');
+    } else if (shouldHaveGenerateVideo && hasGenerateVideo) {
+      const artifactJobsPath = this.getArtifactJobsPath();
+      this.unregisterTool('generateVideo');
+      this.registerTool(new GenerateVideoTool({
+        app: this.app,
+        vault: this.vault,
+        llmSettings: settings,
+        artifactJobsPath
+      }));
+    }
+
+    if (shouldHaveGenerateVideo && !hasCheckGeneratedArtifact) {
+      const artifactJobsPath = this.getArtifactJobsPath();
+      this.registerTool(new CheckGeneratedArtifactTool({
+        app: this.app,
+        vault: this.vault,
+        llmSettings: settings,
+        artifactJobsPath
+      }));
+    } else if (!shouldHaveGenerateVideo && hasCheckGeneratedArtifact) {
+      this.unregisterTool('checkGeneratedArtifact');
+    } else if (shouldHaveGenerateVideo && hasCheckGeneratedArtifact) {
+      const artifactJobsPath = this.getArtifactJobsPath();
+      this.unregisterTool('checkGeneratedArtifact');
+      this.registerTool(new CheckGeneratedArtifactTool({
+        app: this.app,
+        vault: this.vault,
+        llmSettings: settings,
+        artifactJobsPath
+      }));
+    }
+  }
+
+  private getArtifactJobsPath(): string {
+    const resolution = resolveVaultRoot(this.settings.settings, {
+      configDir: this.app.vault.configDir
+    });
+    return `${resolution.dataPath}/artifact-jobs.jsonl`;
+  }
+
+  private shouldHaveGenerateAudio(settings: LLMProviderSettings | undefined): boolean {
+    return listConfiguredSpeechProviders(settings, this.settings.settings.apps).length > 0;
+  }
+
+  /** Rebuild generateAudio from current settings. ElevenLabs keys live in Apps, so both changes land here. */
+  private refreshGenerateAudio(settings: LLMProviderSettings | undefined): void {
+    const shouldHaveGenerateAudio = this.shouldHaveGenerateAudio(settings);
+    const hasGenerateAudio = this.hasTool('generateAudio');
+
+    this.unregisterTool('listVoices');
+    if (shouldHaveGenerateAudio) {
+      this.registerTool(new ListVoicesTool({
+        llmSettings: settings ?? null,
+        appsSettings: this.settings.settings.apps
+      }));
+    }
+
+    if (shouldHaveGenerateAudio && !hasGenerateAudio) {
+      this.registerTool(new GenerateAudioTool({
+        app: this.app,
+        vault: this.vault,
+        llmSettings: settings ?? null,
+        appsSettings: this.settings.settings.apps
+      }));
+    } else if (!shouldHaveGenerateAudio && hasGenerateAudio) {
+      this.unregisterTool('generateAudio');
+    } else if (shouldHaveGenerateAudio && hasGenerateAudio) {
+      this.unregisterTool('generateAudio');
+      this.registerTool(new GenerateAudioTool({
+        app: this.app,
+        vault: this.vault,
+        llmSettings: settings ?? null,
+        appsSettings: this.settings.settings.apps
+      }));
+    }
+  }
+
+  private shouldHaveGenerateVideo(settings: LLMProviderSettings | undefined): boolean {
+    const googleConfig = settings?.providers?.google;
+    const hasGoogleVideo = googleConfig?.enabled === true && !!googleConfig.apiKey?.trim();
+    const openRouterConfig = settings?.providers?.openrouter;
+    const hasOpenRouterVideo = openRouterConfig?.enabled === true && !!openRouterConfig.apiKey?.trim();
+    return hasGoogleVideo || hasOpenRouterVideo;
   }
 
   /**
@@ -226,6 +400,10 @@ export class PromptManagerAgent extends BaseAgent {
     if (this.settingsEventRef) {
       LLMSettingsNotifier.unsubscribe(this.settingsEventRef);
       this.settingsEventRef = null;
+    }
+    if (this.appsEventRef) {
+      LLMSettingsNotifier.unsubscribe(this.appsEventRef);
+      this.appsEventRef = null;
     }
   }
 
@@ -295,12 +473,18 @@ export class PromptManagerAgent extends BaseAgent {
    * @param executor The SubagentExecutor instance
    * @param contextProvider Function that provides execution context
    */
+  setRemoteAgentJobs(service: import('../../services/remoteAgents/RemoteAgentJobService').RemoteAgentJobService): void {
+    this.subagentTool.setRemoteAgentJobs(service);
+  }
+
   setSubagentExecutor(
     executor: SubagentExecutor,
     contextProvider: () => SubagentToolContext
   ): void {
     this.subagentTool.setSubagentExecutor(executor);
     this.subagentTool.setContextProvider(contextProvider);
+    // Saved prompts run from this chat use the same subagent settings.
+    this.executePromptsTool.setAgentContextProvider(() => contextProvider());
   }
 
   /**

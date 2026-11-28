@@ -1,23 +1,22 @@
-const PROVIDERS_WITHOUT_EXPLICIT_TOOL_SCHEMAS = new Set([
-  'webllm',
-  'perplexity'
-]);
+import { Platform } from 'obsidian';
 
-/**
- * Return whether a provider should receive explicit tool schemas in chat flows.
- * WebLLM has tool behavior baked into the model, while Perplexity does not
- * support Nexus tool calling at all.
- */
+/** Whether a provider should receive explicit tool schemas in chat flows. */
 export function shouldPassToolSchemasToProvider(providerId?: string | null): boolean {
-  if (!providerId) {
-    return false;
-  }
+  return Boolean(providerId) && providerId !== 'webllm' && !isTextOnlyProvider(providerId);
+}
 
-  return !PROVIDERS_WITHOUT_EXPLICIT_TOOL_SCHEMAS.has(providerId);
+/** Antigravity's Windows print-mode adapter and Perplexity only support text completion. */
+export function isTextOnlyProvider(providerId?: string | null): boolean {
+  return providerId === 'perplexity' || (providerId === 'google-gemini-cli' && Platform.isWin);
 }
 
 /**
  * Perplexity is intentionally limited to text/search behavior in Nexus chat.
+ *
+ * Deliberate narrow predicate, kept intentionally: it is currently consumer-less
+ * in src/ (the text-only seam moved to isTextOnlyProvider), but is retained as a
+ * Perplexity-specific check for any future Perplexity-only branch — do NOT
+ * broaden it to other providers, and do NOT delete it.
  */
 export function isPerplexityProvider(providerId?: string | null): boolean {
   return providerId === 'perplexity';

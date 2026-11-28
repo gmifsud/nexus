@@ -23,7 +23,8 @@ import { DatabaseRow } from './base/BaseRepository';
 import {
   IWorkspaceRepository,
   CreateWorkspaceData,
-  UpdateWorkspaceData
+  UpdateWorkspaceData,
+  WorkspaceConflictError
 } from './interfaces/IWorkspaceRepository';
 import { WorkspaceMetadata } from '../../types/storage/HybridStorageTypes';
 import {
@@ -34,6 +35,9 @@ import {
 import { PaginatedResult, PaginationParams } from '../../types/pagination/PaginationTypes';
 import { QueryOptions } from '../interfaces/IStorageAdapter';
 import { QueryCache } from '../optimizations/QueryCache';
+import { parseJsonColumn } from '../utils/jsonColumn';
+import { purgeWorkspaceRows, workspaceOwnedStreamPaths } from '../workspaceOwnership';
+import { workspaceStreamPath, workspaceStreamPathForRemoval } from './base/workspaceStreamPath';
 
 type SqliteValue = string | number | null;
 
@@ -62,7 +66,7 @@ export class WorkspaceRepository
 
   protected readonly tableName = 'workspaces';
   protected readonly entityType = 'workspace';
-  protected readonly jsonlPath = (id: string): string => `workspaces/ws_${id}.jsonl`;
+  protected readonly jsonlPath = (id: string): string => workspaceStreamPath(id, this.entityType);
 
   constructor(deps: RepositoryDependencies) {
     super(deps);
@@ -97,6 +101,16 @@ export class WorkspaceRepository
 
     try {
       await this.transaction(async () => {
+        // 0. Refuse a create SQLite would reject, before anything is written.
+        //    The event append below cannot be rolled back with the transaction,
+        //    so letting the INSERT be the uniqueness check leaves a
+        //    `workspace_created` for a workspace that was never created — and
+        //    replay applies it with INSERT OR REPLACE, overwriting (same id) or
+        //    deleting (same name) the real one on the next cache rebuild.
+        //    Inside the transaction, so concurrent creates are serialized
+        //    against this check.
+        await this.assertNoConflict(id, data.name);
+
         // 1. Write event to JSONL
         await this.writeEvent<WorkspaceCreatedEvent>(
           this.jsonlPath(id),
@@ -142,14 +156,41 @@ export class WorkspaceRepository
 
       return id;
     } catch (error) {
-      this.logError('create', error);
+      // A conflict is an answer for the caller to handle (WorkspaceService
+      // reuses the existing default workspace), not a storage failure.
+      if (!(error instanceof WorkspaceConflictError)) {
+        this.logError('create', error);
+      }
       throw error;
+    }
+  }
+
+  private async assertNoConflict(id: string, name: string): Promise<void> {
+    const existing = await this.sqliteCache.queryOne<{ id: string; name: string }>(
+      'SELECT id, name FROM workspaces WHERE id = ? OR name = ? LIMIT 1',
+      [id, name]
+    );
+    if (existing) {
+      throw new WorkspaceConflictError(existing.id === id ? 'id' : 'name', existing.id, name);
     }
   }
 
   async update(id: string, data: UpdateWorkspaceData): Promise<void> {
     try {
       await this.transaction(async () => {
+        // 0. A rename onto another workspace's name would fail UNIQUE(name)
+        //    after the event below was already appended — the same orphan
+        //    event `create` guards against. Refuse it first.
+        if (data.name !== undefined) {
+          const holder = await this.sqliteCache.queryOne<{ id: string }>(
+            'SELECT id FROM workspaces WHERE name = ? AND id != ? LIMIT 1',
+            [data.name, id]
+          );
+          if (holder) {
+            throw new WorkspaceConflictError('name', holder.id, data.name);
+          }
+        }
+
         // 1. Write event to JSONL
         const eventData: Partial<{ name: string; description: string; rootFolder: string; lastAccessed: number; isActive: boolean; isArchived: boolean; dedicatedAgentId: string; contextJson: string }> = {
           lastAccessed: data.lastAccessed ?? Date.now()
@@ -220,28 +261,93 @@ export class WorkspaceRepository
       this.invalidateCache(id);
       this.log('update', { id });
     } catch (error) {
-      this.logError('update', error);
+      if (!(error instanceof WorkspaceConflictError)) {
+        this.logError('update', error);
+      }
       throw error;
     }
   }
 
+  /**
+   * Permanently delete a workspace and everything keyed to it.
+   *
+   * This is the only destructive delete in the storage layer and it is reachable
+   * only from the settings UI (`WorkspacesTab`) — the AI gets `archiveWorkspace`,
+   * which is reversible. Do not expose it to a tool.
+   *
+   * ## Ordering, and what happens when half of it fails
+   *
+   * JSONL is the source of truth and SQLite is a rebuildable cache, so the two
+   * halves are NOT symmetric and the order is a deliberate choice:
+   *
+   *   1. Tombstone. A `workspace_deleted` event goes into the workspace stream
+   *      first. If everything after this fails, the stream that survives is
+   *      self-cancelling — replay creates the workspace and its children, then
+   *      `WorkspaceEventApplier.applyWorkspaceDeleted` purges all of them again
+   *      (both paths share `purgeWorkspaceRows`). It also makes
+   *      `reconcileMissingWorkspaces` skip the file.
+   *   2. Streams. Both owned streams are removed (workspace AND tasks — see
+   *      `workspaceOwnedStreamPaths`). Every removal is attempted even if an
+   *      earlier one throws, so a retry has less to do, and the errors are
+   *      aggregated and rethrown.
+   *   3. SQLite. Only if step 2 removed everything.
+   *
+   * The failure modes this produces, on purpose:
+   *
+   * - **Stream removal fails** → we throw BEFORE touching SQLite. Nothing is
+   *   destroyed, the workspace still lists, and `WorkspaceService` skips its
+   *   'deleted' notification because we threw. The delete is a retryable no-op.
+   * - **SQLite purge fails** (a local transaction, so barely reachable) → the
+   *   rows are stale cache over a JSONL store that no longer has the workspace.
+   *   The next `rebuildCache()` clears them. It converges on deleted.
+   *
+   * The order is chosen so that every partial failure converges toward the
+   * user's intent (deleted) rather than away from it. The opposite order —
+   * SQLite first — converges on the workspace coming BACK with all its states
+   * at the next rebuild, which is the shape of #333 and the bug this method
+   * was rewritten to remove.
+   */
   async delete(id: string): Promise<void> {
     try {
-      await this.transaction(async () => {
-        // 1. Write event to JSONL
-        await this.writeEvent<WorkspaceDeletedEvent>(
-          this.jsonlPath(id),
-          {
-            type: 'workspace_deleted',
-            workspaceId: id
-          }
-        );
+      // 1. Tombstone, so a stream we fail to remove still cancels itself out.
+      //
+      // Minted with the REMOVAL guard, not `this.jsonlPath` (the write guard):
+      // the streams most in need of a permanent delete are the malformed ones
+      // the write guard now refuses to create, and they are already on disk.
+      // Routing this through the write tier would throw here and skip both the
+      // stream removal and the SQLite purge below, making every pre-existing
+      // phantom workspace undeletable. Path safety is still enforced.
+      await this.writeEvent<WorkspaceDeletedEvent>(
+        workspaceStreamPathForRemoval(id, this.entityType),
+        {
+          type: 'workspace_deleted',
+          workspaceId: id
+        }
+      );
 
-        // 2. Delete from SQLite (cascades to sessions, states, traces)
-        await this.sqliteCache.run('DELETE FROM workspaces WHERE id = ?', [id]);
+      // 2. Remove the source of truth: every stream the workspace owns.
+      const streamFailures: string[] = [];
+      for (const streamPath of workspaceOwnedStreamPaths(id)) {
+        try {
+          await this.jsonlWriter.deleteStream(streamPath);
+        } catch (error) {
+          streamFailures.push(error instanceof Error ? error.message : String(error));
+        }
+      }
+      if (streamFailures.length > 0) {
+        throw new Error(
+          `Workspace ${id} was not deleted: its event stream(s) could not be removed ` +
+          `(${streamFailures.join('; ')}). Nothing was removed from the cache, so the ` +
+          'workspace is unchanged and the delete can be retried.'
+        );
+      }
+
+      // 3. Now the cache, which is only ever catching up to the event store.
+      await this.transaction(async () => {
+        await purgeWorkspaceRows(this.sqliteCache, id);
       });
 
-      // 3. Invalidate cache
+      // 4. Invalidate cache
       this.invalidateCache();
       this.log('delete', { id });
     } catch (error) {
@@ -337,14 +443,6 @@ export class WorkspaceRepository
     };
   }
 
-  async getByName(name: string): Promise<WorkspaceMetadata | null> {
-    const row = await this.sqliteCache.queryOne<WorkspaceRow>(
-      'SELECT * FROM workspaces WHERE name = ?',
-      [name]
-    );
-    return row ? this.rowToEntity(row) : null;
-  }
-
   async updateLastAccessed(id: string): Promise<void> {
     const now = Date.now();
 
@@ -383,9 +481,7 @@ export class WorkspaceRepository
 
   protected rowToEntity(row: DatabaseRow): WorkspaceMetadata {
     const workspaceRow = row as WorkspaceRow;
-    const context = workspaceRow.contextJson
-      ? this.parseJsonValue<WorkspaceMetadata['context']>(workspaceRow.contextJson)
-      : undefined;
+    const context = parseJsonColumn<WorkspaceMetadata['context']>(workspaceRow.contextJson, `WorkspaceRepository.context#${workspaceRow.id}`);
 
     return {
       id: workspaceRow.id,
@@ -401,11 +497,4 @@ export class WorkspaceRepository
     };
   }
 
-  private parseJsonValue<T>(json: string): T | undefined {
-    try {
-      return JSON.parse(json) as T;
-    } catch {
-      return undefined;
-    }
-  }
 }

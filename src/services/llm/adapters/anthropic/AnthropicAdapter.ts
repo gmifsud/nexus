@@ -12,20 +12,31 @@ import {
   ModelInfo,
   ProviderCapabilities,
   ModelPricing,
-  ToolCall
+  ToolCall,
+  TokenUsage,
+  SearchResult
 } from '../types';
+import { WebSearchUtils } from '../../utils/WebSearchUtils';
+import { extractStreamErrorMessage } from '../../streaming/streamErrorFrames';
 import { ANTHROPIC_MODELS, ANTHROPIC_DEFAULT_MODEL } from './AnthropicModels';
-import { ThinkingEffortMapper } from '../../utils/ThinkingEffortMapper';
+import { ThinkingEffortMapper, isAnthropicAdaptiveThinkingModel, mapAnthropicAdaptiveEffort } from '../../utils/ThinkingEffortMapper';
+import { staticModelToModelInfo, getStaticModelPricing } from '../shared/StaticModelHelpers';
+import type { AnthropicThinkingBlock, ThinkingEffort } from '../../../../types/llm/ProviderTypes';
+import { TokenUsageExtractor } from '../../utils/TokenUsageExtractor';
+import { acceptsSamplingParams } from '../shared/SamplingParams';
 
 interface AnthropicMessage {
   role: string;
-  content: string;
+  content: string | AnthropicContentBlock[];
 }
 
 interface AnthropicUsage {
   input_tokens?: number;
   output_tokens?: number;
   total_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  server_tool_use?: { web_search_requests?: number };
 }
 
 interface AnthropicToolDefinition {
@@ -65,6 +76,9 @@ interface AnthropicContentBlock {
   thinking?: string;
   type_name?: string;
   content?: AnthropicContentBlock[];
+  title?: string;
+  url?: string;
+  citations?: Array<{ type?: string; title?: string; url?: string }>;
 }
 
 interface AnthropicResponse {
@@ -75,6 +89,31 @@ interface AnthropicResponse {
   usage?: AnthropicUsage;
   error?: { message?: string };
   message?: { usage?: AnthropicUsage };
+}
+
+interface AnthropicStreamEvent extends AnthropicResponse {
+  type?: string;
+  index?: number;
+  content_block?: {
+    type?: string;
+    id?: string;
+    name?: string;
+    thinking?: string;
+    signature?: string;
+    data?: string;
+    content?: AnthropicContentBlock[];
+    citations?: Array<{ type?: string; title?: string; url?: string }>;
+  };
+  delta?: {
+    type?: string;
+    text?: string;
+    partial_json?: string;
+    thinking?: string;
+    signature?: string;
+    stop_reason?: string | null;
+    stop_sequence?: string | null;
+    citation?: { type?: string; title?: string; url?: string };
+  };
 }
 
 export class AnthropicAdapter extends BaseAdapter {
@@ -114,43 +153,53 @@ export class AnthropicAdapter extends BaseAdapter {
         messages = this.buildMessages(prompt, options?.systemPrompt);
       }
 
-      let maxTokens = options?.maxTokens || 4096;
+      let maxTokens = this.resolveMaxTokens(options);
       const tools: AnthropicToolDefinition[] = [];
       const requestParams: Record<string, unknown> = {
         model: this.normalizeModelId(options?.model || this.currentModel),
         max_tokens: maxTokens,
-        messages: messages.filter(msg => msg.role !== 'system'),
+        // Compaction can supply stored Nexus messages. Only the API envelope
+        // belongs on the wire; retain native tool/thinking blocks inside content.
+        messages: messages.filter(msg => msg.role !== 'system')
+          .map(({ role, content }) => ({ role, content })),
         temperature: options?.temperature,
         stream: true
       };
+      this.dropUnsupportedSampling(requestParams);
 
-      // Add system message if provided (either from messages or from options)
+      // Add system message if provided (either from messages or from options).
+      // Sent as a block with a cache breakpoint: the system prompt is the stable
+      // prefix now that history travels as turns, so Anthropic can serve it
+      // from cache on every turn after the first. Below the model's minimum
+      // cacheable length the marker is ignored, which costs nothing.
       const systemMessage = messages.find(msg => msg.role === 'system');
-      if (systemMessage) {
-        requestParams.system = systemMessage.content;
-      } else if (options?.systemPrompt) {
-        requestParams.system = options.systemPrompt;
+      const systemText = systemMessage
+        ? this.contentToText(systemMessage.content)
+        : options?.systemPrompt;
+      if (systemText) {
+        requestParams.system = [{
+          type: 'text',
+          text: systemText,
+          cache_control: { type: 'ephemeral' }
+        }];
       }
 
-      // Extended thinking mode for Claude 4 models
+      // Use adaptive thinking on Claude 4.6+ and manual budgets on 4.5.
       if (options?.enableThinking && this.supportsThinking(options?.model || this.currentModel)) {
         const effort = options?.thinkingEffort || 'medium';
-        const thinkingParams = ThinkingEffortMapper.getAnthropicParams({ enabled: true, effort });
-        const budgetTokens = thinkingParams?.budget_tokens || 16000;
-        requestParams.thinking = {
-          type: 'enabled',
-          budget_tokens: budgetTokens
-        };
-        // Ensure max_tokens > budget_tokens (Anthropic API requirement)
-        if (maxTokens <= budgetTokens) {
-          maxTokens = budgetTokens + 1024;
-          requestParams.max_tokens = maxTokens;
-        }
+        maxTokens = this.applyThinkingConfig(
+          requestParams,
+          options?.model || this.currentModel,
+          effort,
+          maxTokens
+        );
+      } else {
+        this.applyDisabledThinkingConfig(requestParams, options);
       }
 
       // Add tools if provided
       if (options?.tools && options.tools.length > 0) {
-        tools.push(...this.convertTools(options.tools as AnthropicToolInput[]));
+        tools.push(...this.convertTools(options.tools));
       }
 
       // Add web search tool if requested
@@ -163,6 +212,10 @@ export class AnthropicAdapter extends BaseAdapter {
       }
 
       if (tools.length > 0) {
+        // Tool definitions precede the system block in Anthropic's cache order;
+        // marking the last one caches the whole tool list as well.
+        const last = tools[tools.length - 1] as AnthropicToolDefinition & { cache_control?: { type: 'ephemeral' } };
+        last.cache_control = { type: 'ephemeral' };
         requestParams.tools = tools;
       }
 
@@ -170,23 +223,60 @@ export class AnthropicAdapter extends BaseAdapter {
       const modelSpec = ANTHROPIC_MODELS.find(m => m.apiName === this.normalizeModelId(options?.model || this.currentModel));
 
       let usage: AnthropicUsage | undefined;
+      let stopReason: string | null = null;
       let thinkingBlockIndex: number | null = null;  // Track thinking block for completion
+      const thinkingBlocks = new Map<number, AnthropicThinkingBlock>();
+      const clientToolIndices = new Set<number>();
+      const webSources = new Map<string, SearchResult>();
+      const responseBlocks = new Map<number, Record<string, unknown>>();
       const nodeStream = await this.requestStream({
         url: `${this.baseUrl}/v1/messages`,
         operation: 'streaming generation',
         method: 'POST',
         headers: this.buildAnthropicHeaders(modelSpec?.betaHeaders),
         body: JSON.stringify(requestParams),
-        timeoutMs: 120_000
+        timeoutMs: 120_000,
+        signal: options?.abortSignal
       });
 
       yield* this.processNodeStream(nodeStream, {
         debugLabel: 'Anthropic',
-        extractContent: (event: AnthropicResponse & { type?: string; index?: number; content_block?: { type?: string; id?: string; name?: string }; delta?: { type?: string; text?: string; partial_json?: string; thinking?: string } }) => {
+        yieldMetadataUpdates: true,
+        yieldUsageUpdates: true,
+        extractMetadata: (parsed) => {
+          this.captureThinkingBlock(parsed, thinkingBlocks);
+          const event = parsed as AnthropicStreamEvent;
+          this.captureResponseBlock(event, responseBlocks);
+          const result: Record<string, unknown> = {};
+          if (event.type === 'message_stop') {
+            result.anthropicResponseContent = Array.from(responseBlocks.entries())
+              .sort(([a], [b]) => a - b).map(([, block]) => block);
+          }
+          if (event.type === 'content_block_start' && event.content_block?.type) {
+            this.addAnthropicSources({ ...event.content_block, type: event.content_block.type }, webSources);
+          }
+          if (event.type === 'content_block_delta' && event.delta?.citation) {
+            this.addAnthropicSources({ type: 'text', citations: [event.delta.citation] }, webSources);
+          }
+          if (webSources.size > 0) result.webSearchResults = Array.from(webSources.values());
+          if (typeof event.delta?.stop_reason === 'string') {
+            stopReason = event.delta.stop_reason;
+            result.stopReason = stopReason;
+          }
+          if (event.delta && 'stop_sequence' in event.delta
+            && (typeof event.delta.stop_sequence === 'string' || event.delta.stop_sequence === null)) {
+            result.stopSequence = event.delta.stop_sequence;
+          }
+          return Object.keys(result).length > 0 ? result : null;
+        },
+        extractContent: (event: AnthropicStreamEvent) => {
+          // message_start carries the input classes (input, cache read, cache
+          // write); message_delta carries the final output count and may repeat
+          // the input classes. Merge so neither event drops the other's fields.
           if (event.type === 'message_start' && event.message?.usage) {
-            usage = event.message.usage;
+            usage = { ...usage, ...event.message.usage };
           } else if (event.type === 'message_delta' && event.usage) {
-            usage = event.usage;
+            usage = { ...usage, ...event.usage };
           } else if (event.type === 'content_block_start' && event.content_block?.type === 'thinking') {
             thinkingBlockIndex = event.index ?? null;
           }
@@ -196,8 +286,12 @@ export class AnthropicAdapter extends BaseAdapter {
           }
           return null;
         },
-        extractToolCalls: (event: AnthropicResponse & { type?: string; index?: number; content_block?: { type?: string; id?: string; name?: string }; delta?: { type?: string; text?: string; partial_json?: string; thinking?: string } }) => {
+        extractToolCalls: (event: AnthropicStreamEvent) => {
+          const preservedThinkingBlocks = Array.from(thinkingBlocks.entries())
+            .sort(([left], [right]) => left - right)
+            .map(([, block]) => block);
           if (event.type === 'content_block_start' && event.content_block?.type === 'tool_use') {
+            if (event.index !== undefined) clientToolIndices.add(event.index);
             return [{
               index: event.index,
               id: event.content_block.id || `anthropic-tool-${event.index ?? 0}`,
@@ -205,35 +299,47 @@ export class AnthropicAdapter extends BaseAdapter {
               function: {
                 name: event.content_block.name || '',
                 arguments: ''
-              }
+              },
+              anthropic_thinking_blocks: preservedThinkingBlocks
             }];
           }
 
-          if (event.type === 'content_block_delta' && event.delta?.type === 'input_json_delta') {
+          if (event.type === 'content_block_delta' && event.delta?.type === 'input_json_delta'
+            && event.index !== undefined && clientToolIndices.has(event.index)) {
             return [{
               index: event.index,
-              id: `anthropic-tool-${event.index ?? 0}`,
+              // Argument fragments carry no ID. Match by block index and keep
+              // the provider ID captured at content_block_start for tool_result.
               function: {
                 name: '',
                 arguments: event.delta.partial_json || ''
               },
-              type: 'function'
+              type: 'function',
+              anthropic_thinking_blocks: preservedThinkingBlocks
             }];
           }
 
           return null;
         },
-        extractFinishReason: (event: AnthropicResponse & { type?: string; error?: { message?: string } }) => {
+        extractFinishReason: (event: AnthropicStreamEvent) => {
           if (event.type === 'message_stop') {
-            return 'stop';
-          }
-          if (event.type === 'error' && event.error?.message) {
-            throw new Error(`Anthropic stream error: ${event.error.message}`);
+            return this.mapStopReason(stopReason);
           }
           return null;
         },
-        extractUsage: () => usage,
-        extractReasoning: (event: AnthropicResponse & { type?: string; index?: number; delta?: { type?: string; thinking?: string } }) => {
+        // Anthropic reports a fatal error over HTTP 200 as an `error` event:
+        // {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}.
+        // (This used to throw from extractFinishReason, where the processor's
+        // parse-error guard swallowed it and the stream just ended silently.)
+        extractError: (event: AnthropicStreamEvent & { error?: { type?: string; message?: string } }) => {
+          if (event.type !== 'error' && !event.error) {
+            return null;
+          }
+          return extractStreamErrorMessage(event, 'Anthropic streaming error') ?? 'Anthropic streaming error';
+        },
+        extractUsage: (event: AnthropicStreamEvent) =>
+          event.type === 'message_start' || event.type === 'message_delta' ? usage : undefined,
+        extractReasoning: (event: AnthropicStreamEvent) => {
           if (event.type === 'content_block_delta' && event.delta?.type === 'thinking_delta') {
             return {
               text: event.delta.thinking || '',
@@ -266,26 +372,9 @@ export class AnthropicAdapter extends BaseAdapter {
   listModels(): Promise<ModelInfo[]> {
     try {
       return Promise.resolve(ANTHROPIC_MODELS.map(model => ({
+        ...staticModelToModelInfo(model),
         // For 1M context models, append :1m to make ID unique
-        id: model.contextWindow >= 1000000 ? `${model.apiName}:1m` : model.apiName,
-        name: model.name,
-        contextWindow: model.contextWindow,
-        maxOutputTokens: model.maxTokens,
-        supportsJSON: model.capabilities.supportsJSON,
-        supportsImages: model.capabilities.supportsImages,
-        supportsFunctions: model.capabilities.supportsFunctions,
-        supportsStreaming: model.capabilities.supportsStreaming,
-        supportsThinking: model.capabilities.supportsThinking,
-        costPer1kTokens: {
-          input: model.inputCostPerMillion / 1000,
-          output: model.outputCostPerMillion / 1000
-        },
-        pricing: {
-          inputPerMillion: model.inputCostPerMillion,
-          outputPerMillion: model.outputCostPerMillion,
-          currency: 'USD',
-          lastUpdated: new Date().toISOString()
-        }
+        id: model.contextWindow >= 1000000 ? `${model.apiName}:1m` : model.apiName
       })));
     } catch (error) {
       this.handleError(error, 'listing models');
@@ -319,16 +408,17 @@ export class AnthropicAdapter extends BaseAdapter {
    */
   private async generateWithBasicMessages(prompt: string, options?: GenerateOptions): Promise<LLMResponse> {
     const messages = this.buildMessages(prompt, options?.systemPrompt);
-    let maxTokens = options?.maxTokens || 4096;
+    let maxTokens = this.resolveMaxTokens(options);
     const tools: AnthropicToolDefinition[] = [];
     
     const requestParams: Record<string, unknown> = {
-      model: options?.model || this.currentModel,
+      model: this.normalizeModelId(options?.model || this.currentModel),
       max_tokens: maxTokens,
       messages: messages.filter(msg => msg.role !== 'system'),
       temperature: options?.temperature,
       stop_sequences: options?.stopSequences
     };
+    this.dropUnsupportedSampling(requestParams);
 
     // Add system message if provided
     const systemMessage = messages.find(msg => msg.role === 'system');
@@ -336,25 +426,22 @@ export class AnthropicAdapter extends BaseAdapter {
       requestParams.system = systemMessage.content;
     }
 
-    // Extended thinking mode for Claude 4 models
+    // Use adaptive thinking on Claude 4.6+ and manual budgets on 4.5.
     if (options?.enableThinking && this.supportsThinking(options?.model || this.currentModel)) {
       const effort = options?.thinkingEffort || 'medium';
-      const thinkingParams = ThinkingEffortMapper.getAnthropicParams({ enabled: true, effort });
-      const budgetTokens = thinkingParams?.budget_tokens || 16000;
-      requestParams.thinking = {
-        type: 'enabled',
-        budget_tokens: budgetTokens
-      };
-      // Ensure max_tokens > budget_tokens (Anthropic API requirement)
-      if (maxTokens <= budgetTokens) {
-        maxTokens = budgetTokens + 1024;
-        requestParams.max_tokens = maxTokens;
-      }
+      maxTokens = this.applyThinkingConfig(
+        requestParams,
+        options?.model || this.currentModel,
+        effort,
+        maxTokens
+      );
+    } else {
+      this.applyDisabledThinkingConfig(requestParams, options);
     }
 
     // Add tools if provided
     if (options?.tools && options.tools.length > 0) {
-      tools.push(...this.convertTools(options.tools as AnthropicToolInput[]));
+      tools.push(...this.convertTools(options.tools));
     }
 
     // Special tools
@@ -392,7 +479,10 @@ export class AnthropicAdapter extends BaseAdapter {
     const toolCalls = this.extractToolCalls(responseJson.content);
     const metadata = {
       thinking: this.extractThinking(responseJson),
-      stopSequence: responseJson.stop_sequence
+      stopReason: responseJson.stop_reason,
+      stopSequence: responseJson.stop_sequence,
+      anthropicResponseContent: responseJson.content,
+      webSearchResults: this.extractAnthropicSources(responseJson.content)
     };
 
     return await this.buildLLMResponse(
@@ -407,6 +497,59 @@ export class AnthropicAdapter extends BaseAdapter {
 
   // Private methods
 
+  private captureResponseBlock(event: AnthropicStreamEvent, blocks: Map<number, Record<string, unknown>>): void {
+    if (event.index === undefined) return;
+    if (event.type === 'content_block_start' && event.content_block) {
+      blocks.set(event.index, { ...event.content_block });
+      return;
+    }
+    const block = blocks.get(event.index);
+    if (!block) return;
+    if (event.type === 'content_block_stop') {
+      if (typeof block['__partialInput'] === 'string') {
+        try { block.input = JSON.parse(block['__partialInput']); } catch { /* Incomplete tool input remains absent. */ }
+        delete block['__partialInput'];
+      }
+      return;
+    }
+    if (event.type !== 'content_block_delta' || !event.delta) return;
+    const delta = event.delta;
+    if (delta.type === 'text_delta' && typeof delta.text === 'string') {
+      block.text = (typeof block.text === 'string' ? block.text : '') + delta.text;
+    } else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
+      block.thinking = (typeof block.thinking === 'string' ? block.thinking : '') + delta.thinking;
+    } else if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
+      block.signature = (typeof block.signature === 'string' ? block.signature : '') + delta.signature;
+    } else if (delta.type === 'citations_delta' && delta.citation) {
+      const existing: unknown[] = Array.isArray(block.citations) ? block.citations as unknown[] : [];
+      block.citations = [...existing, delta.citation];
+    } else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
+      const json = (typeof block['__partialInput'] === 'string' ? block['__partialInput'] : '') + delta.partial_json;
+      block['__partialInput'] = json;
+    }
+  }
+
+  private extractAnthropicSources(blocks: AnthropicContentBlock[] | undefined): SearchResult[] {
+    const sources = new Map<string, SearchResult>();
+    for (const block of blocks || []) this.addAnthropicSources(block, sources);
+    return Array.from(sources.values());
+  }
+
+  private addAnthropicSources(block: AnthropicContentBlock, sources: Map<string, SearchResult>): void {
+    if (block.type === 'web_search_result') {
+      const source = WebSearchUtils.validateSearchResult({ title: block.title || block.url, url: block.url });
+      if (source) sources.set(source.url, source);
+    }
+    for (const citation of block.citations || []) {
+      if (citation.type !== 'web_search_result_location') continue;
+      const source = WebSearchUtils.validateSearchResult({ title: citation.title || citation.url, url: citation.url });
+      if (source) sources.set(source.url, source);
+    }
+    if (Array.isArray(block.content)) {
+      for (const child of block.content) this.addAnthropicSources(child, sources);
+    }
+  }
+
   /**
    * Normalize model ID by removing :1m suffix to match against apiName
    * The :1m suffix is used to distinguish the 1M context variant in the UI,
@@ -416,9 +559,115 @@ export class AnthropicAdapter extends BaseAdapter {
     return modelId.replace(':1m', '');
   }
 
+  private resolveMaxTokens(options?: GenerateOptions): number {
+    const modelId = this.normalizeModelId(options?.model || this.currentModel);
+    // The request requires max_tokens; unknown model limits cannot be inferred.
+    return options?.maxTokens ?? ANTHROPIC_MODELS.find(model => model.apiName === modelId)?.maxTokens ?? 4096;
+  }
+
   private supportsThinking(modelId: string): boolean {
     const model = ANTHROPIC_MODELS.find(m => m.apiName === this.normalizeModelId(modelId));
     return model?.capabilities.supportsThinking || false;
+  }
+
+  private supportsAdaptiveThinking(modelId: string): boolean {
+    return isAnthropicAdaptiveThinkingModel(this.normalizeModelId(modelId));
+  }
+
+  private captureThinkingBlock(
+    event: AnthropicStreamEvent,
+    blocks: Map<number, AnthropicThinkingBlock>
+  ): void {
+    const index = event.index;
+    if (index === undefined) {
+      return;
+    }
+
+    if (event.type === 'content_block_start' && event.content_block?.type === 'thinking') {
+      blocks.set(index, {
+        type: 'thinking',
+        thinking: event.content_block.thinking || '',
+        signature: event.content_block.signature || ''
+      });
+      return;
+    }
+
+    if (event.type === 'content_block_start' && event.content_block?.type === 'redacted_thinking') {
+      blocks.set(index, {
+        type: 'redacted_thinking',
+        data: event.content_block.data || ''
+      });
+      return;
+    }
+
+    const existing = blocks.get(index);
+    if (!existing || existing.type !== 'thinking' || event.type !== 'content_block_delta') {
+      return;
+    }
+
+    if (event.delta?.type === 'thinking_delta') {
+      existing.thinking += event.delta.thinking || '';
+    } else if (event.delta?.type === 'signature_delta') {
+      existing.signature += event.delta.signature || '';
+    }
+  }
+
+  /** Newer Claude models reject `temperature` even with thinking off. */
+  private dropUnsupportedSampling(requestParams: Record<string, unknown>): void {
+    if (!acceptsSamplingParams(ANTHROPIC_MODELS, this.normalizeModelId(String(requestParams.model)))) {
+      delete requestParams.temperature;
+    }
+  }
+
+  private applyDisabledThinkingConfig(requestParams: Record<string, unknown>, options?: GenerateOptions): void {
+    if (this.normalizeModelId(options?.model || this.currentModel) !== 'claude-haiku-5-5') return;
+    // Haiku defaults to adaptive thinking if the field is omitted. Explicitly
+    // disable it and keep a stale enabled-mode effort below the rejection tier.
+    const effort = options?.thinkingEffort || 'medium';
+    requestParams.thinking = { type: 'disabled' };
+    requestParams.output_config = { effort: effort === 'xhigh' || effort === 'max' ? 'high' : effort };
+  }
+
+  protected generateCacheKey(prompt: string, options?: GenerateOptions): string {
+    const key = super.generateCacheKey(prompt, options);
+    const model = this.normalizeModelId(options?.model || this.currentModel);
+    if (model !== 'claude-haiku-5-5') return key;
+    const requested = options?.thinkingEffort || 'medium';
+    const effort = options?.enableThinking
+      ? mapAnthropicAdaptiveEffort(requested, model)
+      : requested === 'xhigh' || requested === 'max' ? 'high' : requested;
+    return `${key}:thinking=${Boolean(options?.enableThinking)}:effort=${effort}`;
+  }
+
+  private applyThinkingConfig(
+    requestParams: Record<string, unknown>,
+    modelId: string,
+    effort: ThinkingEffort,
+    maxTokens: number
+  ): number {
+    // Anthropic rejects sampling temperature whenever thinking is enabled.
+    delete requestParams.temperature;
+
+    if (this.supportsAdaptiveThinking(modelId)) {
+      requestParams.thinking = { type: 'adaptive', display: 'summarized' };
+      requestParams.output_config = { effort: mapAnthropicAdaptiveEffort(effort, modelId) };
+      return maxTokens;
+    }
+
+    const thinkingParams = ThinkingEffortMapper.getAnthropicParams({ enabled: true, effort }, maxTokens);
+    const budgetTokens = thinkingParams?.budget_tokens ?? 16000;
+    if ((effort === 'xhigh' || effort === 'max') && budgetTokens < 1024) {
+      throw new Error('Anthropic manual thinking at Extra high or Max requires maxTokens of at least 2048.');
+    }
+    requestParams.thinking = { type: 'enabled', budget_tokens: budgetTokens };
+
+    if (maxTokens <= budgetTokens) {
+      const adjustedMaxTokens = budgetTokens + 1024;
+      requestParams.max_tokens = adjustedMaxTokens;
+      return adjustedMaxTokens;
+    }
+
+    return maxTokens;
   }
 
   private buildAnthropicHeaders(betaHeaders?: string[]): Record<string, string> {
@@ -485,47 +734,35 @@ export class AnthropicAdapter extends BaseAdapter {
     return undefined;
   }
 
+  /** Prose of a system message that may already be a block array. */
+  private contentToText(content: string | AnthropicContentBlock[]): string {
+    if (typeof content === 'string') return content;
+    return content.map(block => block.text || '').filter(Boolean).join('\n');
+  }
+
   private mapStopReason(reason: string | null): 'stop' | 'length' | 'tool_calls' | 'content_filter' {
     if (!reason) return 'stop';
     
     const reasonMap: Record<string, 'stop' | 'length' | 'tool_calls' | 'content_filter'> = {
       'end_turn': 'stop',
       'max_tokens': 'length',
+      'model_context_window_exceeded': 'length',
       'tool_use': 'tool_calls',
-      'stop_sequence': 'stop'
+      'stop_sequence': 'stop',
+      'refusal': 'content_filter'
     };
     return reasonMap[reason] || 'stop';
   }
 
-  protected extractUsage(response: AnthropicResponse): { promptTokens: number; completionTokens: number; totalTokens: number } | undefined {
+  protected extractUsage(response: AnthropicResponse): TokenUsage | undefined {
     if (response.usage) {
-      return {
-        promptTokens: response.usage.input_tokens || 0,
-        completionTokens: response.usage.output_tokens || 0,
-        totalTokens: (response.usage.input_tokens || 0) + (response.usage.output_tokens || 0)
-      };
+      // Grosses up input_tokens with cache reads/writes and carries the cache fields.
+      return TokenUsageExtractor.normalize(response.usage);
     }
     return undefined;
   }
 
-  private getCostPer1kTokens(modelId: string): { input: number; output: number } | undefined {
-    const model = ANTHROPIC_MODELS.find(m => m.apiName === this.normalizeModelId(modelId));
-    if (!model) return undefined;
-
-    return {
-      input: model.inputCostPerMillion / 1000,
-      output: model.outputCostPerMillion / 1000
-    };
-  }
-
   getModelPricing(modelId: string): Promise<ModelPricing | null> {
-    const costs = this.getCostPer1kTokens(modelId);
-    if (!costs) return Promise.resolve(null);
-
-    return Promise.resolve({
-      rateInputPerMillion: costs.input * 1000,
-      rateOutputPerMillion: costs.output * 1000,
-      currency: 'USD'
-    });
+    return Promise.resolve(getStaticModelPricing(ANTHROPIC_MODELS, this.normalizeModelId(modelId)));
   }
 }

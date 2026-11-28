@@ -268,6 +268,28 @@ describe('TaskManager Tools', () => {
       expect(result.success).toBe(false);
       expect(result.error).toContain('Not found');
     });
+
+    it('forwards metadata mode and removals and documents them in the schema', async () => {
+      mockService.updateProject.mockResolvedValue();
+
+      await tool.execute({
+        ...baseParams,
+        projectId: 'proj-1',
+        metadata: { added: true },
+        metadataMode: 'merge',
+        removeMetadataKeys: ['stale']
+      });
+
+      expect(mockService.updateProject).toHaveBeenCalledWith('proj-1', expect.objectContaining({
+        metadata: { added: true },
+        metadataMode: 'merge',
+        removeMetadataKeys: ['stale']
+      }));
+      const properties = tool.getParameterSchema().properties as Record<string, Record<string, unknown>>;
+      expect(properties.metadataMode.enum).toEqual(['merge', 'replace']);
+      expect(properties.removeMetadataKeys.type).toBe('array');
+      expect(properties.metadata.description).toMatch(/Shallow-merged/);
+    });
   });
 
   // ============================================================================
@@ -323,6 +345,7 @@ describe('TaskManager Tools', () => {
 
       expect(result.success).toBe(true);
       expect(result.taskId).toBe('task-new');
+      expect(result.taskRef).toBe('T-tasknew');
     });
 
     it('should return error when projectId missing', async () => {
@@ -343,6 +366,39 @@ describe('TaskManager Tools', () => {
       });
       expect(result.success).toBe(false);
       expect(result.error).toContain('title');
+    });
+
+    it('should return error when title is whitespace-only', async () => {
+      const result = await tool.execute({
+        ...baseParams,
+        projectId: 'proj-1',
+        title: '   '
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('title');
+      expect(mockService.createTask).not.toHaveBeenCalled();
+    });
+
+    it('should return error when title is the wrong type', async () => {
+      const result = await tool.execute({
+        ...baseParams,
+        projectId: 'proj-1',
+        title: 123 as unknown as string
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('title');
+      expect(mockService.createTask).not.toHaveBeenCalled();
+    });
+
+    it('should return error when projectId is the wrong type', async () => {
+      const result = await tool.execute({
+        ...baseParams,
+        projectId: { id: 'p' } as unknown as string,
+        title: 'Task'
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('projectId');
+      expect(mockService.createTask).not.toHaveBeenCalled();
     });
 
     it('should pass all optional params to service', async () => {
@@ -428,6 +484,7 @@ describe('TaskManager Tools', () => {
     it('result schema advertises noteLinks items with required notePath + linkType', () => {
       const schema = tool.getResultSchema() as Record<string, any>;
       const taskItem = schema.properties.tasks.items;
+      expect(taskItem.properties.taskRef).toBeDefined();
       expect(taskItem.properties.noteLinks).toBeDefined();
       const noteLinkItem = taskItem.properties.noteLinks.items;
       expect(noteLinkItem.required).toEqual(['notePath', 'linkType']);
@@ -466,6 +523,15 @@ describe('TaskManager Tools', () => {
       const result = await tool.execute({ ...baseParams, taskId: '' });
       expect(result.success).toBe(false);
       expect(result.error).toContain('taskId');
+    });
+
+    it('should shorten UUID task IDs in status labels', () => {
+      const label = tool.getStatusLabel(
+        { taskId: '12345678-90ab-cdef-1234-567890abcdef' },
+        'present'
+      );
+
+      expect(label).toBe('Updating task T-12345678');
     });
 
     it('should add dependencies', async () => {
@@ -523,6 +589,24 @@ describe('TaskManager Tools', () => {
 
       expect(result.success).toBe(false);
       expect(result.error).toContain('cycle');
+    });
+
+    it('forwards metadata-only operations and documents them in the schema', async () => {
+      mockService.updateTask.mockResolvedValue();
+
+      await tool.execute({
+        ...baseParams,
+        taskId: 'task-1',
+        removeMetadataKeys: ['stale']
+      });
+
+      expect(mockService.updateTask).toHaveBeenCalledWith('task-1', expect.objectContaining({
+        removeMetadataKeys: ['stale']
+      }));
+      const properties = tool.getParameterSchema().properties as Record<string, Record<string, unknown>>;
+      expect(properties.metadataMode.enum).toEqual(['merge', 'replace']);
+      expect(properties.removeMetadataKeys.type).toBe('array');
+      expect(properties.metadata.description).toMatch(/Shallow-merged/);
     });
   });
 

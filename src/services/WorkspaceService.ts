@@ -10,14 +10,17 @@ import { FileSystemService } from './storage/FileSystemService';
 import { IndexManager } from './storage/IndexManager';
 import { IndividualWorkspace, WorkspaceMetadata, SessionData, MemoryTrace, StateData } from '../types/storage/StorageTypes';
 import { IStorageAdapter } from '../database/interfaces/IStorageAdapter';
+import { WorkspaceConflictError } from '../database/repositories/interfaces/IWorkspaceRepository';
 import * as HybridTypes from '../types/storage/HybridStorageTypes';
 import type { VaultOperations } from '../core/VaultOperations';
 import type { MCPSettings } from '../types/plugin/PluginTypes';
-import { StorageAdapterOrGetter, resolveAdapter, withDualBackend, withReadableBackend } from './helpers/DualBackendExecutor';
+import { StorageAdapterOrGetter, resolveAdapter, resolveReadableAdapter, resolveWritableAdapter, withDualBackend, withReadableBackend, withWritableBackend } from './helpers/DualBackendExecutor';
 import { convertWorkspaceMetadata } from './helpers/WorkspaceTypeConverters';
 import { normalizeWorkspaceData, normalizeWorkspaceContext } from './helpers/WorkspaceNormalizer';
+import type { ProjectWorkspace } from '../database/types/workspace/WorkspaceTypes';
 import { WorkspaceSessionService } from './workspace/WorkspaceSessionService';
 import { WorkspaceStateService } from './workspace/WorkspaceStateService';
+import { withTimeout } from '../utils/withTimeout';
 import {
   SystemGuidesWorkspaceProvider,
   type SystemGuidesWorkspaceSummary,
@@ -27,6 +30,13 @@ import {
 // Export constant for backward compatibility
 export const GLOBAL_WORKSPACE_ID = 'default';
 const DEFAULT_WORKSPACE_NAME = 'Default Workspace';
+
+/**
+ * Ceiling on waiting for the query cache to finish replaying. Long enough to
+ * cover a normal post-load rebuild, short enough that a stalled one fails the
+ * operation instead of wedging it.
+ */
+const QUERY_READY_WAIT_MS = 5000;
 
 interface WorkspaceServiceOptions {
   vaultOperations?: VaultOperations;
@@ -96,7 +106,46 @@ export class WorkspaceService {
     return resolveAdapter(this.storageAdapterOrGetter);
   }
 
-  private isWorkspaceNameUniqueConstraint(error: unknown): boolean {
+  /**
+   * Whether listWorkspaces() results can honestly be described as COMPLETE.
+   *
+   * False during the post-load rebuild, when the SQLite cache is still
+   * replaying JSONL and list queries return a partial set (measured live at 1
+   * of 12 workspaces seconds after a reload). Any caller about to tell an
+   * agent "these are the only workspaces that exist" must check this first —
+   * that claim is what stops agents inventing names, so it must never be made
+   * about a partial list.
+   */
+  isListComplete(): boolean {
+    const adapter = this.getReadyAdapter();
+    if (!adapter) {
+      return false;
+    }
+    return adapter.isQueryReady?.() ?? adapter.isReady();
+  }
+
+  /**
+   * Block until the query cache has finished replaying, bounded so a stalled
+   * rebuild cannot hang a write path. Returns whether it actually settled.
+   */
+  private async waitForQueryReady(): Promise<boolean> {
+    const adapter = this.getReadyAdapter();
+    if (!adapter) {
+      return false;
+    }
+    if (adapter.isQueryReady?.()) {
+      return true;
+    }
+    if (typeof adapter.waitForQueryReady !== 'function') {
+      return adapter.isReady();
+    }
+    return withTimeout(adapter.waitForQueryReady(), QUERY_READY_WAIT_MS, false);
+  }
+
+  private isWorkspaceUniqueConflict(error: unknown): boolean {
+    if (error instanceof WorkspaceConflictError) {
+      return true;
+    }
     const message = error instanceof Error ? error.message : String(error);
     return message.includes('UNIQUE constraint failed: workspaces.name');
   }
@@ -104,6 +153,15 @@ export class WorkspaceService {
   private async reuseExistingWorkspaceAfterUniqueError(
     data: Partial<IndividualWorkspace>
   ): Promise<IndividualWorkspace | null> {
+    // The constraint is proof that a row with this name already exists, so a
+    // null lookup here means our view is stale — not that the workspace is
+    // absent. Both lookups below already returned null moments ago (that is
+    // how we reached the INSERT at all), so repeating them against a cache
+    // that is still replaying JSONL fails precisely when this recovery is
+    // needed: observed live as "Failed to persist session" on the first CLI
+    // call after every reload. Let the rebuild settle before looking again.
+    await this.waitForQueryReady();
+
     const existingById = data.id ? await this.getWorkspace(data.id) : null;
     if (existingById) {
       return existingById;
@@ -195,6 +253,43 @@ export class WorkspaceService {
     );
   }
 
+  /** Discovery keeps context definitions, without fetching sessions, traces or file bodies. */
+  async listWorkspaceDiscovery(options?: {
+    sortBy?: 'name' | 'created' | 'lastAccessed'; sortOrder?: 'asc' | 'desc'; limit?: number;
+  }): Promise<ProjectWorkspace[]> {
+    const raw = typeof this.storageAdapterOrGetter === 'function' ? this.storageAdapterOrGetter() : this.storageAdapterOrGetter;
+    if (raw && !resolveReadableAdapter(raw)) {
+      if (raw.isReady() && typeof raw.waitForQueryReady === 'function') await withTimeout(raw.waitForQueryReady(), QUERY_READY_WAIT_MS, false);
+      if (!resolveReadableAdapter(raw)) throw new Error('Workspace discovery is still initializing or rebuilding. Retry when storage is query-ready.');
+    }
+    return withReadableBackend(this.storageAdapterOrGetter, async adapter => {
+      const workspaces: ProjectWorkspace[] = [];
+      const pageSize = options?.limit && options.limit > 0 ? Math.min(100, options.limit) : 100;
+      for (let page = 0; ; page++) {
+        const result = await adapter.getWorkspaces({ page, pageSize,
+          sortBy: options?.sortBy ?? 'lastAccessed', sortOrder: options?.sortOrder ?? 'desc' });
+        workspaces.push(...result.items.map(workspace => ({ ...workspace,
+          context: workspace.context ? normalizeWorkspaceContext(workspace.context).context : undefined })));
+        if (!result.hasNextPage || (options?.limit !== undefined && workspaces.length >= options.limit)) break;
+        if (result.items.length === 0) throw new Error('Workspace discovery pagination did not advance. Retry after storage finishes rebuilding.');
+      }
+      return options?.limit !== undefined ? workspaces.slice(0, options.limit) : workspaces;
+    }, async () => {
+      const rows = await this.getWorkspaces(options);
+      const workspaces: ProjectWorkspace[] = [];
+      for (const row of rows) {
+        const full = await this.fileSystem.readWorkspace(row.id);
+        if (!full) { workspaces.push(row); continue; }
+        // Legacy files contain sessions, but the returned projection does not.
+        const workspace: ProjectWorkspace = { id: full.id, name: full.name, description: full.description, rootFolder: full.rootFolder,
+          created: full.created, lastAccessed: full.lastAccessed, isActive: full.isActive, isArchived: full.isArchived, context: full.context };
+        workspaces.push({ ...workspace,
+          context: workspace.context ? normalizeWorkspaceContext(workspace.context).context : undefined });
+      }
+      return workspaces;
+    });
+  }
+
   /**
    * Get workspaces with flexible sorting and filtering (uses index only - lightweight and fast)
    */
@@ -244,6 +339,79 @@ export class WorkspaceService {
     );
   }
 
+  private toIndividualWorkspace(metadata: HybridTypes.WorkspaceMetadata): IndividualWorkspace {
+    return {
+      id: metadata.id,
+      name: metadata.name,
+      description: metadata.description,
+      rootFolder: metadata.rootFolder,
+      created: metadata.created,
+      lastAccessed: metadata.lastAccessed,
+      isActive: metadata.isActive,
+      isArchived: metadata.isArchived,
+      dedicatedAgentId: metadata.dedicatedAgentId,
+      context: metadata.context ? normalizeWorkspaceContext(metadata.context).context : metadata.context,
+      sessions: {}
+    };
+  }
+
+  /**
+   * Return the workspace with `data.id` — or, failing that, the one named
+   * `data.name` — creating it only when the store that will hold it has
+   * neither. For well-known workspaces that code provisions on its own
+   * (the default workspace), never for user-initiated creates.
+   *
+   * Do not rebuild this out of `getWorkspace` + `createWorkspace`. While
+   * storage is starting those two consult different stores: the read falls
+   * back to the legacy `.workspaces` index the moment the hybrid adapter is
+   * not ready, while the create waits for the adapter and writes through it.
+   * On a vault-root install the legacy index never holds hybrid workspaces,
+   * so the check said "missing" on every plugin load and the create appended
+   * one more `workspace_created` event before SQLite rejected the row. Here
+   * the existence check and the write go to the same store, after it has
+   * finished replaying.
+   */
+  async ensureWorkspace(
+    data: Partial<IndividualWorkspace> & { id: string; name: string }
+  ): Promise<IndividualWorkspace> {
+    const adapter = await resolveWritableAdapter(this.storageAdapterOrGetter);
+    if (!adapter) {
+      // No hybrid adapter in play: the legacy store is the store of record,
+      // and that is what both getWorkspace and createWorkspace use.
+      const existing = await this.getWorkspace(data.id) ?? await this.getWorkspaceByNameOrId(data.name);
+      return existing ?? this.createWorkspace(data);
+    }
+
+    // A cache that is still replaying JSONL answers "missing" for rows it
+    // has not reached yet, and acting on that answer is the duplicate. Wait
+    // on the adapter's own readiness (bounded by its hydration watchdog), not
+    // the short service cap: nobody is waiting on this, and guessing is
+    // exactly the failure being prevented.
+    const settled = typeof adapter.waitForQueryReady === 'function'
+      ? await adapter.waitForQueryReady()
+      : adapter.isReady();
+    if (!settled) {
+      throw new Error(
+        `Workspace storage did not finish loading; cannot tell whether workspace "${data.name}" already exists.`
+      );
+    }
+
+    const byId = await adapter.getWorkspace(data.id);
+    if (byId) {
+      return this.toIndividualWorkspace(byId);
+    }
+    const byName = await adapter.getWorkspaces({ search: data.name, pageSize: 100 });
+    // Exact first (that is what UNIQUE(name) compares); then case-folded, so a
+    // legacy default saved as "default workspace" is adopted, not duplicated.
+    const nameMatch = byName.items.find(ws => ws.name === data.name)
+      ?? byName.items.find(ws => ws.name.toLowerCase() === data.name.toLowerCase());
+    if (nameMatch) {
+      return this.toIndividualWorkspace(nameMatch);
+    }
+
+    return this.createWorkspace(data);
+  }
+
   /**
    * Get full workspace with sessions and traces (loads individual file)
    * NOTE: When using IStorageAdapter, this only returns metadata.
@@ -258,22 +426,7 @@ export class WorkspaceService {
       this.storageAdapterOrGetter,
       async (adapter) => {
         const metadata = await adapter.getWorkspace(id);
-        if (!metadata) {
-          return null;
-        }
-        return {
-          id: metadata.id,
-          name: metadata.name,
-          description: metadata.description,
-          rootFolder: metadata.rootFolder,
-          created: metadata.created,
-          lastAccessed: metadata.lastAccessed,
-          isActive: metadata.isActive,
-          isArchived: metadata.isArchived,
-          dedicatedAgentId: metadata.dedicatedAgentId,
-          context: metadata.context ? normalizeWorkspaceContext(metadata.context).context : metadata.context,
-          sessions: {}
-        };
+        return metadata ? this.toIndividualWorkspace(metadata) : null;
       },
       async () => {
         const workspace = await this.fileSystem.readWorkspace(id);
@@ -339,8 +492,11 @@ export class WorkspaceService {
    * Create new workspace (writes file + updates index)
    */
   async createWorkspace(data: Partial<IndividualWorkspace>): Promise<IndividualWorkspace> {
-    // Use new adapter if available and ready (avoids blocking on SQLite initialization)
-    const adapterForCreate = this.getReadyAdapter();
+    // Wait for the adapter rather than taking the legacy branch the moment it
+    // is not ready: this notifies 'created' on completion, and a create that
+    // landed only in the legacy store would announce a workspace that vanishes
+    // on the next read — the mirror image of #333.
+    const adapterForCreate = await resolveWritableAdapter(this.storageAdapterOrGetter);
     if (adapterForCreate) {
       // Convert context to HybridTypes format if provided
       const hybridContext = data.context ? {
@@ -381,7 +537,7 @@ export class WorkspaceService {
         const isDefaultWorkspace =
           hybridData.id === GLOBAL_WORKSPACE_ID || hybridData.name === DEFAULT_WORKSPACE_NAME;
 
-        if (isDefaultWorkspace && this.isWorkspaceNameUniqueConstraint(error)) {
+        if (isDefaultWorkspace && this.isWorkspaceUniqueConflict(error)) {
           const existingWorkspace = await this.reuseExistingWorkspaceAfterUniqueError(hybridData);
           if (existingWorkspace) {
             return existingWorkspace;
@@ -422,7 +578,9 @@ export class WorkspaceService {
    */
   async updateWorkspace(id: string, updates: Partial<IndividualWorkspace>): Promise<void> {
     this.ensureSystemWorkspaceMutable(id);
-    await withDualBackend(
+    // Notifies 'updated' on completion, so it must not complete vacuously —
+    // see deleteWorkspace and #333.
+    await withWritableBackend(
       this.storageAdapterOrGetter,
       async (adapter) => {
         const hybridUpdates: Partial<HybridTypes.WorkspaceMetadata> = {};
@@ -504,7 +662,13 @@ export class WorkspaceService {
    */
   async deleteWorkspace(id: string): Promise<void> {
     this.ensureSystemWorkspaceMutable(id);
-    await withDualBackend(
+    // withWritableBackend, not withDualBackend: during startup hydration the
+    // adapter is not ready, and the legacy branch deletes an `<id>.json` that
+    // a vault-root install never wrote. The delete reported success, the
+    // notification below told the UI the row was gone, and the workspace came
+    // back on the next read (#333). Now it either lands in the event store or
+    // throws, and the throw skips the notification.
+    await withWritableBackend(
       this.storageAdapterOrGetter,
       async (adapter) => {
         await adapter.deleteWorkspace(id);

@@ -139,6 +139,32 @@ describe('AbortHandler', () => {
   // ==========================================================================
 
   describe('handleAbort - message without content', () => {
+    it('preserves completed tool-only progress when Stop is chosen at the limit', async () => {
+      const conversation = createConversation({ messages: [createUserMessage(), createAssistantMessage({
+        id: 'msg_tools', content: '\n\n', toolCalls: TOOL_CALLS.mixed, isLoading: true,
+      })] });
+
+      await handler.handleAbort(conversation, 'msg_tools');
+
+      const message = conversation.messages.find(item => item.id === 'msg_tools');
+      expect(message).toBeDefined();
+      expect(message?.toolCalls).toEqual(TOOL_CALLS.mixed.filter(call => call.result !== undefined || call.success !== undefined));
+      expect(message?.state).toBe('aborted');
+      expect(message?.isLoading).toBe(false);
+      expect(mockChatService.updateConversation).toHaveBeenCalledWith(conversation);
+    });
+
+    it('preserves reasoning-only progress and recognizes DOM abort errors', async () => {
+      const conversation = createConversation({ messages: [createUserMessage(), createAssistantMessage({
+        id: 'msg_reasoning', content: '', reasoning: 'Checking the next step', isLoading: true,
+      })] });
+
+      const handled = await handler.handleIfAbortError(new DOMException('Stopped by user', 'AbortError'), conversation, 'msg_reasoning');
+
+      expect(handled).toBe(true);
+      expect(conversation.messages.find(item => item.id === 'msg_reasoning')?.state).toBe('aborted');
+    });
+
     it('should delete empty message from conversation', async () => {
       const conversation = createConversation({
         messages: [
@@ -146,6 +172,7 @@ describe('AbortHandler', () => {
           createAssistantMessage({
             id: 'msg_empty',
             content: '',
+            toolCalls: undefined,
             isLoading: true,
             state: 'streaming'
           })
@@ -166,6 +193,7 @@ describe('AbortHandler', () => {
           createAssistantMessage({
             id: 'msg_whitespace',
             content: '   \n  ',
+            toolCalls: undefined,
             isLoading: true
           })
         ]
@@ -183,6 +211,7 @@ describe('AbortHandler', () => {
           createAssistantMessage({
             id: 'msg_empty',
             content: '',
+            toolCalls: undefined,
             isLoading: true
           })
         ]
@@ -285,6 +314,123 @@ describe('AbortHandler', () => {
 
       expect(result).toBe(false);
       expect(mockChatService.updateConversation).not.toHaveBeenCalled();
+    });
+  });
+
+  // ==========================================================================
+  // finalizeErroredPlaceholder (issue #271, claim b)
+  // A non-abort error before the first token must clear the stuck spinner.
+  // ==========================================================================
+
+  describe('finalizeErroredPlaceholder', () => {
+    it('clears isLoading and marks invalid when generation errors before any token', async () => {
+      const conversation = createConversation({
+        messages: [
+          createUserMessage(),
+          createAssistantMessage({
+            id: 'msg_ai',
+            content: '',
+            isLoading: true,
+            state: 'draft'
+          })
+        ]
+      });
+
+      await handler.finalizeErroredPlaceholder(conversation, 'msg_ai');
+
+      const aiMessage = conversation.messages.find(m => m.id === 'msg_ai');
+      expect(aiMessage).toBeDefined();
+      expect(aiMessage?.isLoading).toBe(false);
+      expect(aiMessage?.state).toBe('invalid');
+      // Persists so a reload cannot resurrect the stuck loading state.
+      expect(mockChatService.updateMessage).toHaveBeenCalled();
+      expect(events.onStreamingUpdate).toHaveBeenCalledWith('msg_ai', '', true, false);
+      expect(events.onConversationUpdated).toHaveBeenCalled();
+    });
+
+    it('preserves any partial content already streamed', async () => {
+      const conversation = createConversation({
+        messages: [
+          createUserMessage(),
+          createAssistantMessage({
+            id: 'msg_ai',
+            content: 'partial answer',
+            isLoading: true,
+            state: 'streaming'
+          })
+        ]
+      });
+
+      await handler.finalizeErroredPlaceholder(conversation, 'msg_ai');
+
+      const aiMessage = conversation.messages.find(m => m.id === 'msg_ai');
+      expect(aiMessage?.content).toBe('partial answer');
+      expect(aiMessage?.isLoading).toBe(false);
+    });
+
+    it('finalizes a partial stream after the first token cleared its spinner', async () => {
+      const conversation = createConversation({
+        messages: [
+          createUserMessage(),
+          createAssistantMessage({
+            id: 'msg_ai', content: 'partial answer', isLoading: false, state: 'streaming'
+          })
+        ]
+      });
+
+      await handler.finalizeErroredPlaceholder(conversation, 'msg_ai');
+
+      expect(conversation.messages.find(m => m.id === 'msg_ai')?.state).toBe('invalid');
+      expect(events.onStreamingUpdate).toHaveBeenCalledWith('msg_ai', 'partial answer', true, false);
+      expect(events.onConversationUpdated).toHaveBeenCalled();
+    });
+
+    it('stops the visible loader even when saving the failed state rejects', async () => {
+      const conversation = createConversation({
+        messages: [
+          createUserMessage(),
+          createAssistantMessage({
+            id: 'msg_ai', content: '', isLoading: true, state: 'draft'
+          })
+        ]
+      });
+      mockChatService.updateMessage.mockRejectedValueOnce(new Error('Storage unavailable'));
+
+      await expect(handler.finalizeErroredPlaceholder(conversation, 'msg_ai'))
+        .rejects.toThrow('Storage unavailable');
+
+      expect(events.onStreamingUpdate).toHaveBeenCalledWith('msg_ai', '', true, false);
+      expect(events.onConversationUpdated).toHaveBeenCalledWith(conversation);
+      expect(conversation.messages.find(m => m.id === 'msg_ai')?.state).toBe('invalid');
+    });
+
+    it('is a no-op when the message already completed', async () => {
+      const conversation = createConversation({
+        messages: [
+          createUserMessage(),
+          createAssistantMessage({
+            id: 'msg_ai',
+            content: 'done',
+            isLoading: false,
+            state: 'complete'
+          })
+        ]
+      });
+
+      await handler.finalizeErroredPlaceholder(conversation, 'msg_ai');
+
+      const aiMessage = conversation.messages.find(m => m.id === 'msg_ai');
+      // Completed message left untouched, no redundant save.
+      expect(aiMessage?.state).toBe('complete');
+      expect(mockChatService.updateMessage).not.toHaveBeenCalled();
+    });
+
+    it('is a no-op when aiMessageId is null', async () => {
+      const conversation = createConversation();
+
+      await handler.finalizeErroredPlaceholder(conversation, null);
+
+      expect(mockChatService.updateMessage).not.toHaveBeenCalled();
     });
   });
 });

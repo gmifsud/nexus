@@ -31,6 +31,10 @@ import {
   ProjectDeletedEvent
 } from '../interfaces/StorageEvents';
 import { PaginatedResult, PaginationParams } from '../../types/pagination/PaginationTypes';
+import { parseJsonColumn } from '../utils/jsonColumn';
+import { resolveMetadataUpdate } from './metadataUpdate';
+import { purgeProjectRows } from '../taskOwnership';
+import { taskStreamPath } from './base/workspaceStreamPath';
 
 interface ProjectRow extends DatabaseRow {
   id: string;
@@ -54,7 +58,7 @@ export class ProjectRepository
   protected readonly entityType = 'project';
 
   protected jsonlPath(workspaceId: string): string {
-    return `tasks/tasks_${workspaceId}.jsonl`;
+    return taskStreamPath(workspaceId, this.entityType);
   }
 
   constructor(deps: RepositoryDependencies) {
@@ -143,8 +147,6 @@ export class ProjectRepository
   }
 
   async update(id: string, data: UpdateProjectData): Promise<void> {
-    const now = Date.now();
-
     try {
       // Look up the project to get workspaceId for JSONL path
       const existing = await this.getById(id);
@@ -152,20 +154,33 @@ export class ProjectRepository
         throw new Error(`Project not found: ${id}`);
       }
 
+      const hasFieldUpdate = data.name !== undefined
+        || data.description !== undefined
+        || data.status !== undefined;
+      let wrote = false;
+
       await this.transaction(async () => {
+        const resolvedMetadata = await this.resolveMetadataInTransaction(id, data);
+        if (!hasFieldUpdate && resolvedMetadata === undefined) {
+          return;
+        }
+
+        wrote = true;
+        const now = Date.now();
+
         // 1. Write event to JSONL
         const eventData: Record<string, unknown> = { updated: now };
         if (data.name !== undefined) eventData.name = data.name;
         if (data.description !== undefined) eventData.description = data.description;
         if (data.status !== undefined) eventData.status = data.status;
-        if (data.metadata !== undefined) eventData.metadataJson = JSON.stringify(data.metadata);
+        if (resolvedMetadata !== undefined) eventData.metadataJson = JSON.stringify(resolvedMetadata);
 
         await this.writeEvent<ProjectUpdatedEvent>(
           this.jsonlPath(existing.workspaceId),
           {
             type: 'project_updated',
             projectId: id,
-            data: eventData as ProjectUpdatedEvent['data']
+            data: eventData
           }
         );
 
@@ -185,9 +200,9 @@ export class ProjectRepository
           setClauses.push('status = ?');
           params.push(data.status);
         }
-        if (data.metadata !== undefined) {
+        if (resolvedMetadata !== undefined) {
           setClauses.push('metadataJson = ?');
-          params.push(JSON.stringify(data.metadata));
+          params.push(JSON.stringify(resolvedMetadata));
         }
 
         params.push(id);
@@ -197,6 +212,10 @@ export class ProjectRepository
           params
         );
       });
+
+      if (!wrote) {
+        return;
+      }
 
       // 3. Invalidate cache
       const statusChanged = data.status !== undefined && data.status !== existing.status;
@@ -213,6 +232,21 @@ export class ProjectRepository
     }
   }
 
+  /**
+   * Permanently delete a project and every task it owns.
+   *
+   * The `ON DELETE CASCADE` the old comment relied on never fired — SQLite
+   * foreign-key enforcement is off on this connection — so the tasks, their
+   * dependency edges and their note links were left behind, and `rebuildCache()`
+   * reproduced them because replay dropped only the `projects` row too.
+   * `purgeProjectRows` is shared with `TaskEventApplier.applyProjectDeleted` so
+   * the two paths cannot drift.
+   *
+   * Ordering: the `project_deleted` tombstone is written first, so if the SQLite
+   * purge fails the cache is merely stale over an event store that already says
+   * "deleted" and the next rebuild converges on deleted. The reverse order
+   * converges on the project coming back.
+   */
   async delete(id: string): Promise<void> {
     try {
       // Look up the project to get workspaceId for JSONL path
@@ -231,8 +265,8 @@ export class ProjectRepository
           }
         );
 
-        // 2. Delete from SQLite (cascades to tasks, deps, note links)
-        await this.sqliteCache.run('DELETE FROM projects WHERE id = ?', [id]);
+        // 2. Delete from SQLite — every row the project owns, not just its own.
+        await purgeProjectRows(this.sqliteCache, id);
       });
 
       // 3. Invalidate cache (project + all tasks in project)
@@ -306,16 +340,40 @@ export class ProjectRepository
   // Protected Methods
   // ============================================================================
 
+  private async resolveMetadataInTransaction(
+    id: string,
+    data: UpdateProjectData
+  ): Promise<Record<string, unknown> | undefined> {
+    const hasMetadataOperation = data.metadata !== undefined
+      || data.metadataMode !== undefined
+      || data.removeMetadataKeys !== undefined;
+    if (!hasMetadataOperation) {
+      return undefined;
+    }
+
+    let current: Record<string, unknown> | undefined;
+    if (data.metadataMode !== 'replace') {
+      const row = await this.sqliteCache.queryOne<{ metadataJson?: string | null }>(
+        'SELECT metadataJson FROM projects WHERE id = ?',
+        [id]
+      );
+      current = parseJsonColumn<Record<string, unknown>>(
+        row?.metadataJson,
+        `ProjectRepository.metadata#${id}`
+      );
+    }
+
+    return resolveMetadataUpdate({
+      current,
+      metadata: data.metadata,
+      metadataMode: data.metadataMode,
+      removeMetadataKeys: data.removeMetadataKeys
+    });
+  }
+
   protected rowToEntity(row: DatabaseRow): ProjectMetadata {
     const projectRow = row as ProjectRow;
-    let metadata: Record<string, unknown> | undefined;
-    if (projectRow.metadataJson) {
-      try {
-        metadata = JSON.parse(projectRow.metadataJson) as Record<string, unknown>;
-      } catch {
-        // Skip unparseable metadata
-      }
-    }
+    const metadata = parseJsonColumn<Record<string, unknown>>(projectRow.metadataJson, `ProjectRepository.metadata#${projectRow.id}`);
 
     return {
       id: projectRow.id,

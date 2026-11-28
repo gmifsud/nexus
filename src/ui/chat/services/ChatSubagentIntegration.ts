@@ -1,3 +1,4 @@
+import type { RemoteAgentJobService } from '../../../services/remoteAgents/RemoteAgentJobService';
 import type { App, Component } from 'obsidian';
 import type NexusPlugin from '../../../main';
 import type { AgentManager } from '../../../services/AgentManager';
@@ -16,6 +17,7 @@ import {
   type SubagentControllerEvents,
 } from '../controllers/SubagentController';
 import type { ConversationData } from '../../../types/chat/ChatTypes';
+import type { ConversationAgentSettings } from '../../../services/llm/utils/SubagentModelResolver';
 
 interface ConversationManagerLike {
   getCurrentConversation(): ConversationData | null;
@@ -23,12 +25,13 @@ interface ConversationManagerLike {
 }
 
 interface ModelAgentManagerLike {
-  getSelectedModel(): { providerId?: string; modelId?: string } | null;
+  getSelectedModel(): { providerId?: string; modelId?: string; contextWindow?: number } | null;
   getSelectedPrompt(): { name?: string; systemPrompt?: string } | null;
   getLoadedWorkspaceData(): Record<string, unknown> | null;
   getContextNotes(): string[];
-  getThinkingSettings(): { enabled?: boolean; effort?: 'low' | 'medium' | 'high' } | null;
+  getThinkingSettings(): { enabled?: boolean; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' } | null;
   getSelectedWorkspaceId(): string | null;
+  getAgentSettings?(): ConversationAgentSettings;
 }
 
 interface NavigationTarget {
@@ -49,6 +52,7 @@ interface SubagentControllerLike {
       directToolExecutor: DirectToolExecutor;
       promptManagerAgent: PromptManagerAgent;
       storageAdapter: HybridStorageAdapter;
+      remoteAgentJobs?: RemoteAgentJobService;
       llmService: NonNullable<ReturnType<ChatService['getLLMService']>>;
     },
     contextProvider: SubagentContextProvider,
@@ -71,7 +75,17 @@ interface ChatSubagentIntegrationResult {
 interface ChatSubagentIntegrationDependencies {
   app: App;
   component: Component;
-  chatService: ChatService;
+  /**
+   * Resolved lazily, never captured at construction time.
+   *
+   * Obsidian's view factory constructs ChatView during layout restoration,
+   * which happens before the plugin's async service graph has produced
+   * `chatService`. A dependency captured by value inside that window stays null
+   * for the whole life of the view, even after the poller in
+   * `ChatView.waitForChatServiceAndInitialize()` assigns the real service.
+   */
+  getChatService: () => ChatService | null;
+  isGenerating?: () => boolean;
   getConversationManager: () => ConversationManagerLike | null;
   getModelAgentManager: () => ModelAgentManagerLike | null;
   getStreamingController: () => StreamingController | null;
@@ -89,6 +103,17 @@ interface ChatSubagentIntegrationDependencies {
 }
 
 export class ChatSubagentIntegration {
+  private pendingRefresh = new Set<string>();
+
+  /** A remote reply must not tear down an active streaming turn. */
+  flushPendingRefresh(): void {
+    if (this.deps.isGenerating?.()) return;
+    const current = this.deps.getConversationManager()?.getCurrentConversation();
+    const refresh = current && this.pendingRefresh.has(current.id);
+    this.pendingRefresh.clear();
+    if (refresh) void this.deps.getConversationManager()?.selectConversation(current);
+  }
+
   constructor(private readonly deps: ChatSubagentIntegrationDependencies) {}
 
   createContextProvider(): SubagentContextProvider {
@@ -100,6 +125,7 @@ export class ChatSubagentIntegration {
       getContextNotes: () => this.deps.getModelAgentManager()?.getContextNotes() || [],
       getThinkingSettings: () => this.deps.getModelAgentManager()?.getThinkingSettings() ?? null,
       getSelectedWorkspaceId: () => this.deps.getModelAgentManager()?.getSelectedWorkspaceId() ?? null,
+      getAgentSettings: () => this.deps.getModelAgentManager()?.getAgentSettings?.() ?? null,
     };
   }
 
@@ -135,7 +161,13 @@ export class ChatSubagentIntegration {
         return { preservationService: null, subagentController: null };
       }
 
-      const llmService = this.deps.chatService.getLLMService();
+      const chatService = this.deps.getChatService();
+      if (!chatService) {
+        console.warn('[ChatSubagentIntegration] Cannot initialize: chatService not available');
+        return { preservationService: null, subagentController: null };
+      }
+
+      const llmService = chatService.getLLMService();
       if (!llmService) {
         console.warn('[ChatSubagentIntegration] Cannot initialize: llmService not available');
         return { preservationService: null, subagentController: null };
@@ -148,17 +180,19 @@ export class ChatSubagentIntegration {
         return { preservationService: null, subagentController: null };
       }
 
+      const remoteAgentJobs = await plugin.getService<RemoteAgentJobService>('remoteAgentJobs');
       const subagentController = this.createSubagentController();
       const contextProvider = this.createContextProvider();
 
       subagentController.initialize(
         {
           app: this.deps.app,
-          chatService: this.deps.chatService,
+          chatService,
           directToolExecutor,
           promptManagerAgent,
           storageAdapter,
           llmService,
+          remoteAgentJobs: remoteAgentJobs ?? undefined,
         },
         contextProvider,
         streamingController,
@@ -212,7 +246,8 @@ export class ChatSubagentIntegration {
       onConversationNeedsRefresh: (conversationId: string) => {
         const currentConversation = this.deps.getConversationManager()?.getCurrentConversation();
         if (currentConversation?.id === conversationId) {
-          void this.deps.getConversationManager()?.selectConversation(currentConversation);
+          this.pendingRefresh.add(conversationId);
+          this.flushPendingRefresh();
         }
       },
     });

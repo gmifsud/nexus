@@ -17,6 +17,10 @@ export interface OAuthBannerConfig {
   providerLabel: string;
   /** Whether the provider is currently connected */
   isConnected: boolean;
+  /** Whether the previous connection expired and needs reauthorization */
+  reconnectRequired?: boolean;
+  /** Overrides the default "connection expired" hint shown when reconnecting */
+  reconnectHint?: string;
   /** Called when the connect button is clicked */
   onConnect: () => void | Promise<void>;
   /** Called when the disconnect button is clicked */
@@ -66,8 +70,14 @@ export function renderOAuthBanner(
   } else {
     // Disconnected state: show standalone connect button
     const connectDiv = container.createDiv('oauth-connect-standalone');
+    if (config.reconnectRequired) {
+      connectDiv.createEl('p', {
+        text: config.reconnectHint ?? `${config.providerLabel} connection expired. Reconnect to continue.`,
+        cls: 'oauth-reconnect-hint',
+      });
+    }
     const connectButton = connectDiv.createEl('button', {
-      text: `Connect with ${config.providerLabel}`,
+      text: `${config.reconnectRequired ? 'Reconnect' : 'Connect'} with ${config.providerLabel}`,
       cls: 'mod-cta oauth-connect-btn',
     });
     connectButton.setAttribute('aria-label', `Connect with ${config.providerLabel} via OAuth`);
@@ -83,11 +93,11 @@ export function renderOAuthBanner(
  * Configuration for rendering a CLI status banner
  */
 export interface CliStatusBannerConfig {
-  /** The provider label to display (e.g., "Gemini CLI") */
+  /** The provider label to display (e.g., "Antigravity CLI") */
   providerLabel: string;
   /** Whether the provider is currently authenticated */
   isAuthenticated: boolean;
-  /** Error/instruction text when not authenticated (e.g., "run `gemini auth` in your terminal") */
+  /** Error/instruction text when not authenticated (e.g., "run `agy` once in your terminal to sign in") */
   notAuthenticatedHint?: string;
   /** Called when the "Check status" button is clicked */
   onCheckStatus: () => void | Promise<void>;

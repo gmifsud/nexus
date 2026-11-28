@@ -23,6 +23,7 @@ import { BranchManager } from './BranchManager';
 import { MessageStreamHandler } from './MessageStreamHandler';
 import { AbortHandler } from '../utils/AbortHandler';
 import { filterCompletedToolCalls } from '../utils/toolCallUtils';
+import { isRemoteAgentReply } from '../../../utils/remoteAgentMessages';
 
 export interface MessageAlternativeServiceEvents {
   onStreamingUpdate: (messageId: string, content: string, isComplete: boolean, isIncremental?: boolean) => void;
@@ -73,7 +74,7 @@ export class MessageAlternativeService {
       workspaceId?: string;
       sessionId?: string;
       temperature?: number;
-      imageProvider?: 'google' | 'openrouter';
+      imageProvider?: 'google' | 'openrouter' | 'openai';
       imageModel?: string;
       transcriptionProvider?: string;
       transcriptionModel?: string;
@@ -95,13 +96,27 @@ export class MessageAlternativeService {
     const userMessage = conversation.messages[aiMessageIndex - 1];
     if (!userMessage || userMessage.role !== 'user') return;
 
+    const previousTurn = this.chatService.turnStore?.get(conversation.id, aiMessageId);
+    if (previousTurn && previousTurn.saveState !== 'saved') {
+      this.events.onError('Save the current response before generating an alternative.');
+      return;
+    }
+
     // Mark retry as in progress
     this.retryInProgress.add(aiMessageId);
 
     const originalContent = aiMessage.content;
     const originalToolCalls = aiMessage.toolCalls ? [...aiMessage.toolCalls] : undefined;
     const originalReasoning = aiMessage.reasoning;
+    const originalReasoningSegments = aiMessage.reasoningSegments;
     const originalState = aiMessage.state || 'complete';
+    const originalAccounting = {
+      metadata: aiMessage.metadata,
+      usage: aiMessage.usage,
+      cost: aiMessage.cost,
+      provider: aiMessage.provider,
+      model: aiMessage.model
+    };
 
     try {
       this.events.onLoadingStateChanged(true);
@@ -115,7 +130,9 @@ export class MessageAlternativeService {
         conversationId: conversation.id,
         state: aiMessage.state || 'complete',
         toolCalls: originalToolCalls,
-        reasoning: originalReasoning
+        reasoning: originalReasoning,
+        reasoningSegments: originalReasoningSegments,
+        ...originalAccounting
       };
 
       const branchId = await this.branchManager.createHumanBranch(
@@ -127,7 +144,11 @@ export class MessageAlternativeService {
       // 1b. Collect and move continuation messages (e.g. tool-call follow-ups)
       //     that follow the retried AI message into the branch so they don't
       //     linger as stale content after the new response streams in.
-      const continuationMessages = conversation.messages.splice(aiMessageIndex + 1);
+      const followingMessages = conversation.messages.splice(aiMessageIndex + 1);
+      // Background job replies are independent of the response being retried.
+      // Keep them in their originating chat instead of copying them into an alternative.
+      conversation.messages.push(...followingMessages.filter(isRemoteAgentReply));
+      const continuationMessages = followingMessages.filter(message => !isRemoteAgentReply(message));
       if (continuationMessages.length > 0 && branchId) {
         const targetBranch = aiMessage.branches?.find(b => b.id === branchId);
         if (targetBranch) {
@@ -143,12 +164,27 @@ export class MessageAlternativeService {
       aiMessage.content = '';
       aiMessage.toolCalls = undefined;
       aiMessage.reasoning = undefined;
+      // Offsets point into the old content, so they must go with it
+      aiMessage.reasoningSegments = undefined;
+      aiMessage.metadata = undefined;
+      aiMessage.replaceMetadata = true;
+      aiMessage.usage = undefined;
+      aiMessage.cost = undefined;
+      aiMessage.provider = undefined;
+      aiMessage.model = undefined;
       aiMessage.isLoading = true;
       aiMessage.state = 'draft';
 
       // Set activeAlternativeIndex to 0 so the UI shows the current message
       // (the original content is now in the branch, navigable via branch arrows)
       aiMessage.activeAlternativeIndex = 0;
+
+      // Keep the historical conversation charge; the old response now lives in
+      // the branch. Persist the cleared active charge before streaming so a new
+      // cost update adds to that history rather than replacing the old charge.
+      await this.chatService.updateMessage(conversation.id, aiMessageId, {
+        ...aiMessage, reasoning: '', reasoningSegments: [], toolCalls: [],
+      });
 
       // 3. Fire UI update so the user sees the cleared message with loading state
       this.events.onConversationUpdated(conversation);
@@ -163,7 +199,7 @@ export class MessageAlternativeService {
       // 6. Stream new response directly into the live conversation
       // The stream handler mutates conversation.messages[aiMessageIndex] in-place,
       // fires onStreamingUpdate events for live UI updates, and handles tool calls.
-      await this.streamHandler.streamResponse(
+      await this.streamHandler.streamAndSave(
         conversation,
         userMessageContent,
         aiMessageId,
@@ -174,13 +210,18 @@ export class MessageAlternativeService {
         }
       );
 
-      // 7. After streaming completes, save the updated conversation
-      await this.chatService.updateConversation(conversation);
-
-      // 8. Fire final UI update
+      // 7. The stream producer persists its terminal snapshot. A second save
+      // here could overwrite a provider cost that arrives just after streaming.
       this.events.onConversationUpdated(conversation);
 
     } catch (error) {
+      const terminal = this.chatService.turnStore?.get(conversation.id, aiMessageId);
+      if (terminal?.state.terminalEvent && terminal.generationId !== previousTurn?.generationId) {
+        this.events.onStreamingUpdate(aiMessageId, terminal.state.content, true, false);
+        this.events.onConversationUpdated(conversation);
+        if (terminal.state.phase === 'failed') this.events.onError(terminal.state.error?.message || 'Failed to generate alternative response');
+        return;
+      }
       if (error instanceof Error && error.name === 'AbortError') {
         // On abort: keep whatever partial content was streamed.
         // The original response is safe in the branch.
@@ -194,7 +235,7 @@ export class MessageAlternativeService {
             abortedMessage.isLoading = false;
             abortedMessage.state = 'aborted';
 
-            await this.chatService.updateConversation(conversation);
+            await this.chatService.updateMessage(conversation.id, aiMessageId, abortedMessage);
             this.events.onStreamingUpdate(aiMessageId, abortedMessage.content, true, false);
           } else {
             // If nothing streamed yet, restore the original visible response
@@ -204,10 +245,12 @@ export class MessageAlternativeService {
               originalContent,
               originalToolCalls,
               originalReasoning,
-              originalState
+              originalState,
+              originalReasoningSegments,
+              originalAccounting
             );
 
-            await this.chatService.updateConversation(conversation);
+            await this.chatService.updateMessage(conversation.id, aiMessageId, abortedMessage);
           }
         }
 
@@ -220,9 +263,11 @@ export class MessageAlternativeService {
             originalContent,
             originalToolCalls,
             originalReasoning,
-            originalState
+            originalState,
+            originalReasoningSegments,
+            originalAccounting
           );
-          await this.chatService.updateConversation(conversation);
+          await this.chatService.updateMessage(conversation.id, aiMessageId, failedMessage);
           this.events.onConversationUpdated(conversation);
         }
 
@@ -262,11 +307,22 @@ export class MessageAlternativeService {
     originalContent: string,
     originalToolCalls: ConversationMessage['toolCalls'],
     originalReasoning: string | undefined,
-    originalState: NonNullable<ConversationMessage['state']>
+    originalState: NonNullable<ConversationMessage['state']>,
+    originalReasoningSegments?: ConversationMessage['reasoningSegments'],
+    originalAccounting?: Pick<ConversationMessage, 'metadata' | 'usage' | 'cost' | 'provider' | 'model'>
   ): void {
     message.content = originalContent;
     message.toolCalls = originalToolCalls;
     message.reasoning = originalReasoning;
+    message.reasoningSegments = originalReasoningSegments;
+    message.metadata = originalAccounting?.metadata;
+    // The failed retry may already have cleared durable metadata. Restore the
+    // original provider block as a full snapshot on the next save.
+    message.replaceMetadata = true;
+    message.usage = originalAccounting?.usage;
+    message.cost = originalAccounting?.cost;
+    message.provider = originalAccounting?.provider;
+    message.model = originalAccounting?.model;
     message.state = originalState;
     message.isLoading = false;
     message.activeAlternativeIndex = 0;

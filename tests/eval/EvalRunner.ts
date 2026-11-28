@@ -32,7 +32,6 @@ import type { LLMProviderSettings } from '../../src/types';
 import { EvalToolExecutor } from './EvalToolExecutor';
 import { LiveToolExecutor } from './LiveToolExecutor';
 import { EvalAdapterRegistry } from './EvalAdapterRegistry';
-import { NEXUS_TOOLS } from './fixtures/tools';
 import { assertToolCalls, assertToolCallRounds, assertNoHallucinatedTools } from './assertions';
 import type { IToolExecutor } from '../../src/services/llm/adapters/shared/ToolExecutionUtils';
 import type {
@@ -43,6 +42,8 @@ import type {
   TurnResult,
   ScenarioResult,
 } from './types';
+import { assertThinkingBehavior } from './thinkingAssertions';
+import type { MessageUsage } from '../../src/types/chat/ChatTypes';
 
 interface ProviderEntry {
   id: string;
@@ -330,7 +331,8 @@ export async function runScenario(
   provider: ProviderEntry,
   model: string,
   tools: Tool[],
-  config: EvalConfig
+  config: EvalConfig,
+  domainTools: Tool[],
 ): Promise<ScenarioResult> {
   const startTime = Date.now();
   const runId = `${provider.id}-${model.replace(/[\\/]/g, '_')}-${scenario.name}`;
@@ -365,6 +367,7 @@ export async function runScenario(
         systemPrompt,
         temperature,
         config,
+        domainTools,
         trace
       );
 
@@ -474,12 +477,12 @@ function isMetaToolSet(tools: Tool[]): boolean {
  * For meta mode, includes both the meta tool names AND domain tool names,
  * since the executor captures inner domain calls from useTools unwrapping.
  */
-function buildValidToolNames(tools: Tool[]): string[] {
+function buildValidToolNames(tools: Tool[], domainTools: Tool[]): string[] {
   const names = tools.map(t => t.function?.name).filter(Boolean) as string[];
   if (isMetaToolSet(tools)) {
     // Also allow domain tool names — these appear in captured calls
     // when useTools unwraps inner calls
-    const domainNames = NEXUS_TOOLS.map(t => t.function?.name).filter(Boolean) as string[];
+    const domainNames = domainTools.map(t => t.function?.name).filter(Boolean) as string[];
     return [...names, ...domainNames];
   }
   return names;
@@ -499,6 +502,7 @@ async function createToolExecutor(
   tools: Tool[],
   runId: string,
   scenario: EvalScenario,
+  domainTools: Tool[],
 ): Promise<{ executor: IToolExecutor & { getCapturedCalls(): CapturedToolCall[]; resetCalls(): void }; cleanup?: () => void }> {
   if (config.mode === 'live') {
     const path = await import('node:path');
@@ -512,7 +516,21 @@ async function createToolExecutor(
 
   const mockExecutor = new EvalToolExecutor();
   if (isMetaToolSet(tools)) {
-    mockExecutor.setDomainTools(NEXUS_TOOLS);
+    mockExecutor.setDomainTools(domainTools);
+  }
+  // Must be set before registerTurnResponses so registrations route to the
+  // per-round FIFO queue rather than the last-write-wins map.
+  if (scenario.sequentialMockResponses === true) {
+    mockExecutor.setSequentialResponses(true);
+  }
+  // Enforce the production context contract (recovery testing) when the scenario
+  // opts in, or globally via EVAL_ENFORCE_CONTEXT=1 (handy for probing whether a
+  // model that omits memory/goal can self-correct on the existing scenarios).
+  if (scenario.enforceContextContract === true || process.env.EVAL_ENFORCE_CONTEXT === '1') {
+    mockExecutor.setEnforceContextContract(true);
+  }
+  if (typeof scenario.forceContextSteering === 'number' && scenario.forceContextSteering > 0) {
+    mockExecutor.setForceContextSteering(scenario.forceContextSteering);
   }
   return { executor: mockExecutor };
 }
@@ -525,10 +543,11 @@ async function executeScenario(
   systemPrompt: string,
   temperature: number,
   config: EvalConfig,
+  domainTools: Tool[],
   trace?: EvalTrace
 ): Promise<TurnResult[]> {
   const runId = `${provider.id}-${model.replace(/[\\/]/g, '_')}-${scenario.name}`;
-  const { executor: toolExecutor } = await createToolExecutor(config, tools, runId, scenario);
+  const { executor: toolExecutor } = await createToolExecutor(config, tools, runId, scenario, domainTools);
   const adapter = await createAdapter(provider);
   const registry = new EvalAdapterRegistry([[provider.id, adapter]]);
 
@@ -540,7 +559,7 @@ async function executeScenario(
   };
 
   const orchestrator = new StreamingOrchestrator(registry, settings, toolExecutor);
-  const validToolNames = buildValidToolNames(tools);
+  const validToolNames = buildValidToolNames(tools, domainTools);
   const turnResults: TurnResult[] = [];
 
   // Conversation history accumulates across exchanges (multi-message conversations)
@@ -593,6 +612,9 @@ async function executeScenario(
       systemPrompt,
       tools,
       temperature,
+      maxTokens: config.defaults.maxTokens,
+      enableThinking: scenario.thinking?.enabled ?? config.defaults.enableThinking ?? false,
+      thinkingEffort: scenario.thinking?.effort ?? config.defaults.thinkingEffort,
       onToolEvent: (event, data) => {
         trace?.write('tool_event', {
           turnIndex,
@@ -603,6 +625,14 @@ async function executeScenario(
     };
 
     let textContent = '';
+    let reasoningContent = '';
+    let reasoningEventCount = 0;
+    let reasoningBeforeFirstTool = false;
+    let sawToolCall = false;
+    let responseHasTools = false;
+    let toolIterations = 0;
+    const responseUsage: NonNullable<TurnResult['responseUsage']> = [];
+    let pendingUsage: MessageUsage | undefined;
 
     try {
       const stream = orchestrator.generateResponseStream(
@@ -611,31 +641,64 @@ async function executeScenario(
       );
 
       for await (const yield_ of stream) {
-        if (yield_.chunk) {
-          textContent += yield_.chunk;
+        if (yield_.type === 'usage.updated') {
+          // Providers emit cumulative snapshots, not increments. Retain only
+          // the latest until the response boundary, then start a fresh request.
+          pendingUsage = { ...yield_.usage };
+          trace?.write('usage_updated', { turnIndex, usage: pendingUsage });
+        }
+        if (yield_.type === 'turn.failed') {
+          throw new Error(yield_.error.message);
+        }
+        if (yield_.type === 'turn.aborted') {
+          throw new Error(yield_.reason ?? 'Generation aborted');
+        }
+        if (yield_.type === 'assistant.delta') {
+          textContent += yield_.text;
           trace?.write('stream_chunk', {
             turnIndex,
-            chunk: yield_.chunk,
+            chunk: yield_.text,
           });
         }
 
-        if (yield_.reasoning) {
+        if (yield_.type === 'reasoning.delta' && yield_.text) {
+          reasoningContent += yield_.text;
+          reasoningEventCount++;
+          if (!sawToolCall) {
+            reasoningBeforeFirstTool = true;
+          }
           trace?.write('stream_reasoning', {
             turnIndex,
-            reasoning: yield_.reasoning,
-            reasoningComplete: yield_.reasoningComplete,
+            reasoning: yield_.text,
           });
         }
 
-        if (yield_.toolCalls && yield_.toolCalls.length > 0) {
+        if (yield_.type === 'tool.snapshot' && yield_.calls.length > 0) {
+          sawToolCall = true;
+          if (yield_.ready) responseHasTools = true;
           trace?.write('stream_tool_calls', {
             turnIndex,
-            toolCalls: yield_.toolCalls,
-            toolCallsReady: yield_.toolCallsReady,
+            toolCalls: yield_.calls,
+            toolCallsReady: yield_.ready,
           });
+        }
+        if (yield_.type === 'response.completed') {
+          responseUsage.push({ completed: true, usage: pendingUsage ?? null });
+          pendingUsage = undefined;
+          if (responseHasTools) {
+            toolIterations++;
+            if (config.defaults.maxToolIterations !== undefined
+              && toolIterations > config.defaults.maxToolIterations) {
+              // Throw while the producer is suspended at the response boundary:
+              // its generator closes before executing tools or requesting more tokens.
+              throw new Error(`Eval tool iteration budget exceeded (${config.defaults.maxToolIterations})`);
+            }
+          }
+          responseHasTools = false;
         }
       }
     } catch (err) {
+      if (pendingUsage) responseUsage.push({ completed: false, usage: pendingUsage });
       // Stream error — record as failed turn
       const errMsg = err instanceof Error ? err.message : String(err);
       trace?.write('stream_error', {
@@ -649,8 +712,12 @@ async function executeScenario(
         expectedTools: exchange.rounds.flatMap(r => r.expectedTools),
         actualToolCalls: toolExecutor.getCapturedCalls(),
         textContent: '',
+        reasoningContent,
+        reasoningEventCount,
+        reasoningBeforeFirstTool,
         errors: [`Stream error: ${errMsg}`],
         durationMs: Date.now() - exchangeStart,
+        responseUsage,
       });
       continue;
     }
@@ -672,8 +739,46 @@ async function executeScenario(
       ? assertToolCalls(allExpected, capturedCalls)
       : assertToolCallRounds(roundExpectations, capturedCalls);
     const hallucinationAssertion = assertNoHallucinatedTools(capturedCalls, validToolNames);
+    const thinkingAssertion = assertThinkingBehavior(scenario.thinking, {
+      reasoningContent,
+      reasoningEventCount,
+      reasoningBeforeFirstTool,
+      sawToolCall,
+      finalText: textContent
+    });
 
-    const errors = [...roundAssertion.errors, ...hallucinationAssertion.errors];
+    const errors = [
+      ...roundAssertion.errors,
+      ...hallucinationAssertion.errors,
+      ...thinkingAssertion.errors
+    ];
+
+    // Context-contract recovery grading. If enforcement steered the model
+    // (incomplete memory/goal), report whether it recovered within the allowed
+    // rounds. Non-recovery already fails the round assertion (no valid call was
+    // ever executed); this just gives a clearer, dedicated reason.
+    if (config.mode === 'mock' && toolExecutor instanceof EvalToolExecutor) {
+      const ctx = toolExecutor.getContextContractStats();
+      if (ctx.enforced && ctx.steeringErrors > 0) {
+        const maxRecovery = scenario.maxRecoveryRounds ?? 3;
+        if (!ctx.recovered) {
+          errors.push(
+            `Context-contract: received ${ctx.steeringErrors} steering error(s) for an incomplete context block (empty memory/goal) and never re-issued a valid useTools call — no recovery.`
+          );
+        } else if (ctx.steeringErrors > maxRecovery) {
+          errors.push(
+            `Context-contract: recovered, but only after ${ctx.steeringErrors} steering errors (max ${maxRecovery}).`
+          );
+        }
+        trace?.write('context_recovery', {
+          turnIndex,
+          steeringErrors: ctx.steeringErrors,
+          recovered: ctx.recovered,
+          maxRecovery,
+        });
+      }
+    }
+
     trace?.write('assertion_result', {
       turnIndex,
       passed: errors.length === 0,
@@ -681,6 +786,9 @@ async function executeScenario(
       expectedTools: exchange.rounds.flatMap(r => r.expectedTools),
       actualToolCalls: capturedCalls,
       textContent: textContent.trim(),
+      reasoningContent: reasoningContent.trim(),
+      reasoningEventCount,
+      reasoningBeforeFirstTool,
     });
 
     turnResults.push({
@@ -689,8 +797,12 @@ async function executeScenario(
       expectedTools: exchange.rounds.flatMap(r => r.expectedTools),
       actualToolCalls: capturedCalls,
       textContent: textContent.trim(),
+      reasoningContent: reasoningContent.trim(),
+      reasoningEventCount,
+      reasoningBeforeFirstTool,
       errors,
       durationMs: Date.now() - exchangeStart,
+      responseUsage,
     });
 
     // Append assistant response and tool call/result pairs to conversation
@@ -783,6 +895,19 @@ async function createAdapter(provider: ProviderEntry): Promise<BaseAdapter> {
     case 'requesty': {
       const { RequestyAdapter } = await import('../../src/services/llm/adapters/requesty/RequestyAdapter');
       return new RequestyAdapter(provider.apiKey);
+    }
+    case 'ollama': {
+      // Ollama's OpenAI-compatible endpoint (/v1/chat/completions). The Nexus
+      // OllamaAdapter is text-only (supportsFunctions: false), so reuse the
+      // LMStudioAdapter — keyless, posts to `${serverUrl}/v1/chat/completions`,
+      // and parses tool calls (native + [TOOL_CALLS]/XML fallbacks). Override
+      // the host with OLLAMA_BASE_URL.
+      const { LMStudioAdapter } = await import('../../src/services/llm/adapters/lmstudio/LMStudioAdapter');
+      return new LMStudioAdapter(process.env.OLLAMA_BASE_URL || 'http://localhost:11434');
+    }
+    case 'lmstudio': {
+      const { LMStudioAdapter } = await import('../../src/services/llm/adapters/lmstudio/LMStudioAdapter');
+      return new LMStudioAdapter(process.env.LMSTUDIO_BASE_URL || 'http://localhost:1234');
     }
     case 'openrouter':
     default: {

@@ -519,6 +519,7 @@ body.theme-light .message-content {
 }
 
 .chat-header .chat-hamburger-button,
+.chat-header .chat-live-voice-button,
 .chat-header .chat-settings-button {
     padding: 4px;
 }
@@ -526,6 +527,7 @@ body.theme-light .message-content {
 /* Header buttons — flat icons matching the status bar icon style.
    No raised appearance, just the icon as the tap target. */
 .chat-hamburger-button,
+.chat-live-voice-button,
 .chat-settings-button {
     background: none;
     border: none;
@@ -541,12 +543,18 @@ body.theme-light .message-content {
 }
 
 .chat-hamburger-button:hover,
+.chat-live-voice-button:hover,
 .chat-settings-button:hover {
     background: none;
     color: var(--text-normal);
 }
 
+.chat-live-voice-button-active {
+    color: var(--interactive-accent);
+}
+
 .chat-hamburger-button:focus-visible,
+.chat-live-voice-button:focus-visible,
 .chat-settings-button:focus-visible {
     outline: 2px solid var(--interactive-accent);
     outline-offset: 2px;
@@ -846,7 +854,7 @@ body.theme-light .message-content {
     align-self: stretch;
     width: 100%;
     max-width: none;
-    margin-top: 1.4rem;
+    margin-top: var(--space-s);
 }
 
 .message-container.message-image {
@@ -900,15 +908,12 @@ body.theme-light .message-content {
     height: 14px;
 }
 
-/* Message Bubbles — ported from .mock-device--glass .minimal-user-bubble
-   (mockup CSS line 2231) and .minimal-message-content--assistant (line 2284).
-   Production class structure differs from the mockup's .minimal-* prefix
-   so the values are applied to .message-container.message-* .message-bubble.
+/* Message Bubbles — the glass redesign. Values live on
+   .message-container.message-* .message-bubble.
 
-   Per user clarification: user bubble color follows the active Obsidian
-   theme (var(--interactive-accent)) instead of the mockup's hardcoded
-   --mock-user-bubble purple. The mockup's box-shadow + border-radius +
-   padding are kept verbatim. */
+   The user bubble colour follows the active Obsidian theme
+   (var(--interactive-accent)) rather than a hardcoded purple, so the bubble
+   reads as "the user's colour" in every theme. */
 .message-bubble {
     width: 100%;
     position: relative;
@@ -934,7 +939,7 @@ body.theme-light .message-content {
 
 /* Assistant: NO bubble. The text floats on the chat background flush with
    the same horizontal padding as the user bubble (1.08rem) so the column
-   feels visually consistent. Mockup line 2284-2290. */
+   feels visually consistent. */
 .message-container.message-assistant .message-bubble {
     background: transparent;
     border: none;
@@ -956,10 +961,8 @@ body.theme-light .message-content {
     display: none;
 }
 
-/* Action row — ported from .mock-device--glass .minimal-actions-row
-   (mockup CSS line 2259) + .minimal-actions-row--user (line 2270) +
-   .minimal-actions-row--assistant (line 2292). Always visible, no pill
-   background, free-floating below the message. */
+/* Action row — always visible, no pill background, free-floating below the
+   message. Per-role overrides follow. */
 .message-actions-external {
     display: flex;
     align-items: center;
@@ -977,7 +980,7 @@ body.theme-light .message-content {
 }
 
 /* User row: align self left, full width, padded to match bubble inset,
-   actions pushed to the right edge. Mockup line 2270-2277. */
+   actions pushed to the right edge. */
 .message-container.message-user .message-actions-external {
     align-self: flex-start;
     align-items: flex-start;
@@ -998,8 +1001,7 @@ body.theme-light .message-content {
    cascade fighting. Currently no declarations; layout spacing lives on the
    parent .message-actions-external via margin-top. */
 
-/* Assistant row: full width, padded to match content inset, left-aligned.
-   Mockup line 2292-2297. */
+/* Assistant row: full width, padded to match content inset, left-aligned. */
 .message-container.message-assistant .message-actions-external {
     width: 100%;
     box-sizing: border-box;
@@ -1007,9 +1009,8 @@ body.theme-light .message-content {
     margin-top: 4px;
 }
 
-/* Action button — ported from .mock-device--glass .minimal-action-btn
-   (mockup CSS line 2315). 28x28 pill, transparent background, muted
-   icons at 16x16 with stroke-width 1.9. */
+/* Action button — 28x28 pill, transparent background, muted icons at 16x16
+   with stroke-width 1.9. */
 .message-action-btn {
     width: 28px;
     height: 28px;
@@ -1089,9 +1090,54 @@ body.theme-light .message-content {
     border-radius: 1.15rem;
 }
 
-/* Message content typography — ported from .mock-device--glass
-   .minimal-message-content (mockup line 2242) and .minimal-message-content
-   p (line 2249). 18px base, 1.52 line-height, 0.38rem paragraph gap. */
+/* Message content typography — 18px base, 1.52 line-height, 0.38rem
+   paragraph gap. */
+/* Thinking blocks sit inline in the turn: each one above the stretch of text it
+   produced, rather than one growing block pinned to the top of the bubble. */
+.message-reasoning {
+    margin: 0.5rem 0;
+    border-left: 2px solid var(--background-modifier-border);
+    padding-left: 0.5rem;
+}
+
+.message-reasoning:first-child {
+    margin-top: 0;
+}
+
+/* One stretch of the turn's visible text, between two thinking blocks. A run the
+   stream opened but never wrote to leaves an empty parser container behind, so
+   collapse that too rather than leaving a gap between blocks. */
+.message-turn-text:empty,
+.message-turn-text > .streaming-content:empty,
+.message-turn-text > .final-content:empty {
+    display: none;
+}
+
+.message-turn-text + .message-turn-text {
+    margin-top: 0.38rem;
+}
+
+.message-reasoning-summary {
+    cursor: pointer;
+    color: var(--text-muted);
+    font-size: var(--font-ui-smaller);
+    font-style: italic;
+    list-style: none;
+    user-select: none;
+}
+
+.message-reasoning-summary::-webkit-details-marker {
+    display: none;
+}
+
+.message-reasoning-content {
+    margin-top: 0.25rem;
+    color: var(--text-muted);
+    font-size: var(--font-ui-smaller);
+    white-space: pre-wrap;
+    opacity: 0.85;
+}
+
 .message-content {
     color: var(--text-normal);
     font-size: 18px;
@@ -1375,6 +1421,235 @@ body.theme-light .message-content {
     opacity: 0.9;
 }
 
+/* Live voice composer takeover. Text status lives in ToolStatusBar; the
+   composer stays visual: session dot, waveform/indicator, and stop button. */
+.chat-live-composer {
+    display: none;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 60px;
+    padding: 11px 55px 11px 13px;
+    border: 1px solid color-mix(in srgb, var(--background-modifier-border) 78%, transparent);
+    border-radius: 11px;
+    background: var(--background-primary);
+    box-sizing: border-box;
+    overflow: hidden;
+}
+
+.chat-input-live-mode .chat-textarea,
+.chat-input-live-mode .chat-send-button {
+    display: none;
+}
+
+.chat-input-live-mode .chat-live-composer {
+    display: flex;
+}
+
+.chat-live-dot {
+    flex: 0 0 auto;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--text-error);
+    animation: chat-live-dot-pulse 1.8s ease-in-out infinite;
+}
+
+.chat-live-waveform {
+    position: relative;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 38px;
+    display: flex;
+    align-items: center;
+    justify-content: stretch;
+    gap: 3px;
+    padding-inline: 2px;
+}
+
+.chat-live-wave-bar {
+    flex: 1 1 0;
+    min-width: 2px;
+    max-width: 8px;
+    height: 30px;
+    border-radius: 999px;
+    background: var(--interactive-accent);
+    opacity: 0.54;
+    transform-origin: center;
+    animation: chat-live-wave-listening 1.55s ease-in-out infinite;
+}
+
+.chat-live-wave-phase-0 { animation-delay: -0ms; }
+.chat-live-wave-phase-1 { animation-delay: -80ms; }
+.chat-live-wave-phase-2 { animation-delay: -160ms; }
+.chat-live-wave-phase-3 { animation-delay: -240ms; }
+.chat-live-wave-phase-4 { animation-delay: -320ms; }
+.chat-live-wave-phase-5 { animation-delay: -400ms; }
+.chat-live-wave-phase-6 { animation-delay: -480ms; }
+.chat-live-wave-phase-7 { animation-delay: -560ms; }
+.chat-live-wave-phase-8 { animation-delay: -640ms; }
+.chat-live-wave-phase-9 { animation-delay: -720ms; }
+.chat-live-wave-phase-10 { animation-delay: -800ms; }
+.chat-live-wave-phase-11 { animation-delay: -880ms; }
+
+.chat-input-live-connecting .chat-live-wave-bar,
+.chat-input-live-error .chat-live-wave-bar {
+    display: none;
+}
+
+.chat-input-live-connecting .chat-live-dot {
+    background: var(--color-yellow);
+}
+
+.chat-input-live-listening .chat-live-dot {
+    background: var(--text-error);
+}
+
+.chat-input-live-user-speaking .chat-live-dot {
+    background: var(--color-cyan);
+}
+
+.chat-input-live-assistant-speaking .chat-live-dot {
+    background: var(--color-green);
+}
+
+.chat-input-live-error .chat-live-dot {
+    background: var(--text-error);
+    animation-duration: 760ms;
+}
+
+.chat-input-live-user-speaking .chat-live-wave-bar {
+    background: var(--color-cyan);
+    opacity: 0.86;
+    animation-name: chat-live-wave-user;
+    animation-duration: 560ms;
+}
+
+.chat-input-live-assistant-speaking .chat-live-wave-bar {
+    background: var(--color-green);
+    opacity: 0.9;
+    animation-name: chat-live-wave-assistant;
+    animation-duration: 1040ms;
+}
+
+.chat-input-live-connecting .chat-live-waveform,
+.chat-input-live-error .chat-live-waveform {
+    justify-content: center;
+}
+
+.chat-input-live-connecting .chat-live-waveform::before {
+    content: "";
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    border: 2px solid color-mix(in srgb, var(--color-yellow) 32%, transparent);
+    border-top-color: var(--color-yellow);
+    animation: chat-live-connecting-spin 860ms linear infinite;
+}
+
+.chat-input-live-connecting .chat-live-waveform::after {
+    content: "";
+    position: absolute;
+    width: min(180px, 58%);
+    height: 1px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--color-yellow) 52%, transparent), transparent);
+    transform: translateY(18px);
+    opacity: 0.68;
+}
+
+.chat-input-live-error .chat-live-composer {
+    border-color: color-mix(in srgb, var(--text-error) 58%, var(--background-modifier-border));
+}
+
+.chat-input-live-error .chat-live-waveform::before,
+.chat-input-live-error .chat-live-waveform::after {
+    content: "";
+    position: absolute;
+    width: 34px;
+    height: 2px;
+    border-radius: 999px;
+    background: var(--text-error);
+}
+
+.chat-input-live-error .chat-live-waveform::before {
+    transform: rotate(45deg);
+}
+
+.chat-input-live-error .chat-live-waveform::after {
+    transform: rotate(-45deg);
+}
+
+.chat-live-stop-button {
+    --icon-size: 12px;
+    position: absolute;
+    top: 50%;
+    right: 8px;
+    transform: translateY(-50%);
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    border: 1px solid color-mix(in srgb, var(--text-error) 56%, var(--background-modifier-border));
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--text-error) 24%, var(--background-primary));
+    color: var(--text-normal);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 0.2s, opacity 0.2s, transform 0.15s;
+    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--background-primary) 72%, var(--text-normal));
+}
+
+.chat-live-stop-button:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--text-error) 34%, var(--background-primary));
+    transform: translateY(-50%) scale(1.05);
+}
+
+.chat-live-voice-output {
+    display: none;
+}
+
+@keyframes chat-live-dot-pulse {
+    0%, 100% {
+        box-shadow: 0 0 0 0 color-mix(in srgb, var(--text-error) 32%, transparent);
+        opacity: 0.82;
+    }
+    50% {
+        box-shadow: 0 0 0 5px transparent;
+        opacity: 1;
+    }
+}
+
+@keyframes chat-live-wave-listening {
+    0%, 100% {
+        transform: scaleY(0.24);
+        opacity: 0.32;
+    }
+    50% {
+        transform: scaleY(0.54);
+        opacity: 0.62;
+    }
+}
+
+@keyframes chat-live-wave-user {
+    0%, 100% { transform: scaleY(0.28); }
+    38% { transform: scaleY(1.22); }
+    72% { transform: scaleY(0.56); }
+}
+
+@keyframes chat-live-wave-assistant {
+    0%, 100% { transform: scaleY(0.42); }
+    25% { transform: scaleY(1.22); }
+    65% { transform: scaleY(0.82); }
+}
+
+@keyframes chat-live-connecting-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
 @keyframes pulse-stop {
     0%, 100% { box-shadow: 0 0 0 0 rgba(var(--text-error-rgb, 239, 68, 68), 0.4); }
     50% { box-shadow: 0 0 0 4px rgba(var(--text-error-rgb, 239, 68, 68), 0); }
@@ -1424,13 +1699,29 @@ body.theme-light .message-content {
 
 /* Error Display */
 .chat-error {
-    background: var(--background-modifier-error);
+    /* Obsidian defines both of these as --color-red; a solid error background
+       makes the --text-error message invisible (#429). Tint it instead. */
+    background: rgba(var(--background-modifier-error-rgb), 0.1);
     color: var(--text-error);
     padding: 0.75rem 1rem;
     margin: 0.5rem 1rem;
     border-radius: 6px;
     border-left: 4px solid var(--text-error);
     animation: errorSlideIn 0.3s ease-out;
+    display: flex;
+    align-items: flex-start;
+    gap: 0.5rem;
+}
+
+.chat-error-text {
+    flex: 1;
+    overflow-wrap: anywhere;
+    user-select: text;
+}
+
+.chat-error-dismiss {
+    flex: none;
+    color: var(--text-error);
 }
 
 @keyframes errorSlideIn {
@@ -1476,118 +1767,479 @@ body.theme-light .message-content {
     background: transparent;
 }
 
-/* =========================== */
-/* ORIGINAL ACCORDION STYLES  */
-/* =========================== */
+/* ===========================================
+   Settings: shared accordion
+   One fold component for the Defaults tab, the Chat settings modal and
+   Get started (docs/plans/defaults-settings-redesign-plan.md, Phase 1).
+   Closed: a quiet row with icon, title and a one-line summary.
+   Open: one lighter card holding the header and its settings.
+   =========================================== */
 
-/* Accordion Styles */
-.mcp-accordion {
-    margin-bottom: 1rem;
-    border: 1px solid var(--background-modifier-border);
-    border-radius: 4px;
-    background-color: var(--background-primary);
+.nexus-accordion {
+    max-width: var(--setting-group-max-width);
+    margin: var(--space-m) auto 0;
+    border-radius: var(--setting-items-radius);
 }
 
-.mcp-accordion-container {
-    display: flex;
-    flex-direction: column;
-    width: 100%;
+.nexus-accordion.is-open {
+    background-color: var(--setting-items-background);
 }
 
-.mcp-accordion-header {
-    order: 1; /* Header first */
-    border-bottom: 1px solid var(--background-modifier-border);
-    background-color: var(--background-secondary);
-}
-
-.mcp-accordion-content {
-    order: 2; /* Content second */
-    max-height: 0;
-    overflow: hidden;
-    transition: max-height 0.3s ease-out;
-}
-
-/* Handle border when accordion is open */
-.mcp-accordion-content.is-open {
-    border-top: 1px solid var(--background-modifier-border);
-    max-height: 70vh; /* Use viewport height for better responsive behavior */
-    overflow-y: auto; /* Enable vertical scrolling when content exceeds height */
-    padding: 15px;
-}
-
-.mcp-accordion-content.is-open ~ .mcp-accordion-header {
-    border-bottom: none;
-}
-
-.mcp-accordion-toggle {
-    width: 100%;
-    padding: 1rem;
-    background: none;
-    border: none;
-    cursor: pointer;
+.nexus-accordion-toggle {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    gap: var(--space-m);
+    width: 100%;
+    height: auto;
+    padding: var(--space-m) var(--setting-items-padding-x);
+    border: 0;
+    border-radius: var(--setting-items-radius);
+    background: transparent;
+    box-shadow: none;
     color: var(--text-normal);
+    font: inherit;
     text-align: left;
+    cursor: pointer;
 }
 
-.mcp-accordion-toggle:hover {
+.nexus-accordion:not(.is-open) .nexus-accordion-toggle:hover {
     background-color: var(--background-modifier-hover);
 }
 
-.mcp-accordion-title {
-    font-size: 1.1em;
-    font-weight: 500;
-    flex: 1;
-    text-align: left;
+.nexus-accordion-toggle:focus-visible {
+    box-shadow: 0 0 0 2px var(--background-modifier-border-focus);
 }
 
-.mcp-accordion-icon {
-    width: 24px;
-    height: 24px;
-    position: relative;
+.nexus-accordion-icon {
+    display: inline-flex;
+    flex: 0 0 auto;
+    color: var(--text-accent);
 }
 
-.mcp-accordion-icon::before,
-.mcp-accordion-icon::after {
+.nexus-accordion-text {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.nexus-accordion-title {
+    font-size: var(--setting-group-heading-size);
+    font-weight: var(--font-semibold);
+}
+
+.nexus-accordion-summary {
+    overflow: hidden;
+    color: var(--text-muted);
+    font-size: var(--font-ui-smaller);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.nexus-accordion-chevron {
+    display: inline-flex;
+    flex: 0 0 auto;
+    color: var(--text-faint);
+}
+
+.nexus-accordion-content.setting-group {
+    max-width: none;
+    margin: 0;
+}
+
+.nexus-accordion-content .setting-items {
+    padding-bottom: var(--space-xs);
+    border-radius: 0 0 var(--setting-items-radius) var(--setting-items-radius);
+    background-color: transparent;
+}
+
+/* Inside an open fold the header sits above the first row, so it gets a divider too. */
+.nexus-accordion-content .setting-items > .setting-item:not(.setting-item-heading):first-child::before {
     content: '';
-    position: absolute;
-    background-color: var(--text-normal);
-    transition: transform 0.25s ease-out;
 }
 
-.mcp-accordion-icon::before {
-    top: 11px;
-    left: 6px;
-    width: 12px;
-    height: 2px;
+/* The top block (Provider, Model, Thinking) sits a little further from the first fold than folds sit from each other. */
+.nexus-settings-folds > .setting-group + .nexus-accordion {
+    margin-top: var(--space-l);
 }
 
-.mcp-accordion-icon::after {
-    top: 6px;
-    left: 11px;
-    width: 2px;
-    height: 12px;
+.modal .nexus-accordion {
+    margin-top: var(--space-s);
 }
 
-.mcp-accordion-icon.is-open::after {
-    transform: rotate(90deg);
+.modal .nexus-settings-folds > .setting-group + .nexus-accordion {
+    margin-top: var(--space-m);
 }
 
-.mcp-accordion-content > div {
-    padding: 1rem;
+/* Subheads inside a fold (Voice: Transcription, Read aloud, Live voice). */
+.setting-group .setting-item.nexus-subhead:not(.setting-item-heading) {
+    padding-bottom: 0;
 }
 
-/* Mobile optimizations */
-@media (max-width: 768px) {
-    .mcp-accordion-toggle {
-        padding: 0.8rem;
-    }
+.nexus-subhead .setting-item-name {
+    color: var(--text-faint);
+    font-size: var(--font-ui-smaller);
+    font-weight: var(--font-semibold);
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+}
 
-    .mcp-accordion-title {
-        font-size: 1em;
-    }
+.setting-group .setting-items > .nexus-subhead + .setting-item::before {
+    content: none;
+}
+
+/* A note row that explains its fold (Subagents: "Used for"). */
+.setting-group .setting-item.nexus-note:not(.setting-item-heading) {
+    padding-bottom: 0;
+}
+
+.nexus-note .setting-item-name {
+    color: var(--text-muted);
+    font-size: var(--font-ui-small);
+}
+
+.setting-group .setting-items > .nexus-note + .setting-item::before {
+    content: none;
+}
+
+/* Context notes listed under the "Context notes" row. */
+.setting-group .setting-item.nexus-note-row:not(.setting-item-heading) {
+    padding-top: 6px;
+    padding-bottom: 6px;
+}
+
+.setting-group .setting-items > .setting-item.nexus-note-row::before {
+    content: none;
+}
+
+.nexus-note-row .setting-item-name {
+    display: flex;
+    align-items: center;
+    gap: var(--space-s);
+    min-width: 0;
+    padding-left: var(--space-m);
+    color: var(--text-muted);
+    font-size: var(--font-ui-small);
+}
+
+.nexus-note-icon {
+    display: inline-flex;
+    flex: 0 0 auto;
+    color: var(--text-faint);
+}
+
+.nexus-note-icon svg {
+    width: 14px;
+    height: 14px;
+}
+
+/* A slider readout Nexus adds itself only on Obsidian builds without a native one. */
+.nexus-slider-value {
+    color: var(--text-muted);
+    font-size: var(--font-ui-small);
+    min-width: 30px;
+    text-align: right;
+}
+
+.nexus-ctx-value {
+    min-width: 40px;
+}
+
+/* Semantic search fold: index counts and indexing progress (plan Phase 4). */
+.nexus-semantic-value {
+    color: var(--text-muted);
+    font-size: var(--font-ui-small);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.setting-item.nexus-semantic-progress .setting-progress-bar {
+    width: 140px;
+}
+
+body.is-mobile .setting-item.nexus-semantic-progress .setting-progress-bar {
+    width: 70px;
+}
+
+.nexus-semantic-off-note {
+    color: var(--text-muted);
+}
+
+/* The embedding model did not load: the row's name reads as an error. */
+.setting-item.nexus-semantic-error .setting-item-name {
+    color: var(--text-error);
+}
+
+body.is-mobile .nexus-accordion-toggle {
+    min-height: 44px;
+}
+
+/* ===========================================
+   Settings: Get started pages
+   The Get started row above the tab strip and the in-tab pages it opens
+   (docs/plans/defaults-settings-redesign-plan.md, Phase 3).
+   =========================================== */
+
+.nexus-get-started {
+    margin-bottom: var(--space-l);
+}
+
+.nexus-row-icon {
+    display: inline-flex;
+    vertical-align: middle;
+    margin-right: var(--space-xs);
+    color: var(--text-accent);
+}
+
+.nexus-row-icon svg {
+    width: 16px;
+    height: 16px;
+}
+
+.setting-item.mod-navigable,
+.setting-item.nexus-other-row {
+    cursor: pointer;
+}
+
+.setting-item.mod-navigable:hover,
+.setting-item.nexus-other-row:hover {
+    background-color: var(--background-modifier-hover);
+}
+
+.setting-item.mod-navigable:first-child:hover {
+    border-radius: var(--setting-items-radius) var(--setting-items-radius) 0 0;
+}
+
+.setting-item.mod-navigable:last-child:hover,
+.setting-item.nexus-other-row:last-child:hover {
+    border-radius: 0 0 var(--setting-items-radius) var(--setting-items-radius);
+}
+
+.setting-item.mod-navigable:only-child:hover {
+    border-radius: var(--setting-items-radius);
+}
+
+.setting-item.mod-navigable:focus-visible,
+.setting-item.nexus-other-row:focus-visible {
+    box-shadow: 0 0 0 2px var(--background-modifier-border-focus);
+}
+
+.setting-item-chevron {
+    display: flex;
+    align-items: center;
+    color: var(--text-faint);
+}
+
+/* Nexus settings span the full pane, like the tab strip above them, instead
+   of Obsidian's 700px setting-group column. */
+.nexus-settings {
+    --setting-group-max-width: none;
+}
+
+/* Obsidian pads and resizes every h2 inside .vertical-tab-content; the page
+   title lines up with the back button and the lede instead. */
+.nexus-settings .nexus-page-head .nexus-page-title {
+    padding: 0;
+    margin: 0;
+    font-size: 22px;
+}
+
+.nexus-gs-page .setting-item {
+    align-items: center;
+}
+
+.nexus-page-head {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-xs);
+    max-width: var(--setting-group-max-width);
+    margin: 0 auto var(--space-m);
+}
+
+.nexus-page-head .nexus-back-button {
+    margin: 0 0 0 -4px;
+    padding: 4px 8px 4px 4px;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--text-muted);
+    font-size: var(--font-ui-small);
+    font-weight: var(--font-normal);
+}
+
+.nexus-page-head .nexus-back-button:hover {
+    color: var(--text-normal);
+    background: var(--background-modifier-hover);
+}
+
+.nexus-page-head .nexus-back-button svg {
+    width: 16px;
+    height: 16px;
+}
+
+.nexus-page-title {
+    margin: 0;
+    font-size: 22px;
+    font-weight: var(--font-semibold);
+    letter-spacing: -0.01em;
+}
+
+.nexus-page-lede {
+    max-width: var(--setting-group-max-width);
+    margin: 0 auto var(--space-l);
+    color: var(--text-muted);
+    font-size: var(--font-ui-small);
+}
+
+.nexus-can {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--space-s) var(--space-xl);
+    max-width: var(--setting-group-max-width);
+    margin: 0 auto var(--space-xl);
+    padding: 0;
+    list-style: none;
+    font-size: var(--font-ui-small);
+}
+
+.nexus-can li {
+    display: flex;
+    align-items: center;
+    gap: var(--space-s);
+}
+
+.nexus-can-icon {
+    display: inline-flex;
+    color: var(--text-accent);
+}
+
+.nexus-can-icon svg {
+    width: 16px;
+    height: 16px;
+}
+
+.setting-item.nexus-gs-heading {
+    flex-wrap: wrap;
+    max-width: var(--setting-group-max-width);
+    margin: 0 auto var(--space-s);
+}
+
+.nexus-gs-apps,
+.nexus-gs-cli {
+    margin-top: var(--space-m);
+}
+
+.nexus-step {
+    display: inline-grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    margin-right: var(--space-xs);
+    border-radius: 50%;
+    background: rgba(var(--interactive-accent-rgb), 0.18);
+    color: var(--text-accent);
+    font-size: 12px;
+    font-weight: var(--font-semibold);
+}
+
+.nexus-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.nexus-status.is-ok {
+    color: var(--text-success);
+}
+
+.nexus-status-check {
+    display: inline-flex;
+}
+
+.nexus-status-check svg {
+    width: 14px;
+    height: 14px;
+}
+
+.nexus-node-missing .setting-item-name {
+    color: var(--text-warning);
+}
+
+.nexus-node-warning {
+    margin-top: var(--space-xs);
+    color: var(--text-warning);
+}
+
+.nexus-code {
+    max-height: 240px;
+    margin: var(--space-s) 0 0;
+    padding: var(--space-s) var(--space-m);
+    overflow: auto;
+    border-radius: var(--radius-s);
+    background: var(--background-primary);
+    color: var(--text-normal);
+    font: 11px/1.5 var(--font-monospace);
+    white-space: pre;
+    user-select: text;
+}
+
+.nexus-prompt {
+    font-family: var(--font-interface);
+    font-size: var(--font-ui-smaller);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.setting-item:has(.nexus-code) {
+    align-items: flex-start;
+}
+
+.setting-item:has(.nexus-code) .setting-item-control {
+    padding-top: 2px;
+}
+
+.nexus-other-steps {
+    margin: 0 var(--setting-items-padding-x) var(--space-s) calc(var(--setting-items-padding-x) + var(--space-s));
+    padding-left: var(--space-m);
+    border-left: 2px solid var(--setting-items-divider-color);
+}
+
+.nexus-other-steps .setting-item {
+    padding-left: 0;
+    padding-right: 0;
+}
+
+.nexus-other-guide {
+    margin: var(--space-s) 0;
+    color: var(--text-muted);
+    font-size: var(--font-ui-smaller);
+}
+
+.nexus-child-row .setting-item-name {
+    padding-left: var(--space-l);
+    color: var(--text-muted);
+    font-size: var(--font-ui-small);
+}
+
+.nexus-child-row .setting-item-description {
+    padding-left: var(--space-l);
+}
+
+.nexus-path-row .setting-item-description {
+    font-family: var(--font-monospace);
+    font-size: 11px;
+}
+
+body.is-mobile .nexus-can {
+    grid-template-columns: 1fr;
+}
+
+body.is-mobile .setting-item.mod-navigable,
+body.is-mobile .setting-item.nexus-other-row,
+body.is-mobile .nexus-page-head .nexus-back-button {
+    min-height: 44px;
 }
 
 /* Setup Prompt Styles */
@@ -1930,14 +2582,6 @@ body.theme-light .message-content {
 .nexus-settings-tab.active {
     border: 1px solid var(--interactive-accent);
     background: var(--background-secondary);
-}
-
-.nexus-settings-accordion {
-    margin-bottom: 16px;
-}
-
-.nexus-settings-accordion-content {
-    padding: 0;
 }
 
 .memory-tab-content {
@@ -2365,7 +3009,7 @@ a:hover {
 }
 
 .dimension-warning-container {
-    background-color: var(--background-modifier-error-rgb);
+    background-color: rgba(var(--background-modifier-error-rgb), 0.1);
     border: 1px solid var(--text-error);
     border-radius: 4px;
     padding: 12px;
@@ -2767,6 +3411,160 @@ a:hover {
     align-items: center;
 }
 
+/* Remote agent connections; see remote-agents-plan.md. */
+.nexus-remote-agent-cards {
+    margin-top: var(--space-l);
+}
+
+.nexus-remote-agent-modal .nexus-remote-agent-url {
+    width: 300px;
+    max-width: 100%;
+}
+
+.nexus-remote-agent-description {
+    width: 280px;
+    max-width: 100%;
+    min-height: 90px;
+}
+
+.nexus-remote-agent-feedback {
+    margin-top: var(--space-m);
+}
+
+.nexus-remote-agent-address {
+    overflow-wrap: anywhere;
+    color: var(--text-faint);
+    font-size: var(--font-ui-smaller);
+}
+
+.nexus-remote-agent-status {
+    margin-top: var(--space-s);
+    color: var(--text-muted);
+    font-size: var(--font-ui-small);
+}
+
+.nexus-remote-agent-status.is-available {
+    color: var(--text-success);
+}
+
+.nexus-remote-agent-status.is-unavailable {
+    color: var(--text-error);
+}
+
+.nexus-remote-agent-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-m);
+    margin-top: var(--space-l);
+}
+
+body.is-mobile .nexus-remote-agent-modal .setting-item {
+    flex-wrap: wrap;
+}
+
+body.is-mobile .nexus-remote-agent-modal .setting-item-control {
+    width: 100%;
+}
+
+body.is-mobile .nexus-remote-agent-modal input,
+body.is-mobile .nexus-remote-agent-modal textarea,
+body.is-mobile .nexus-remote-agent-modal button {
+    min-height: 44px;
+    max-width: 100%;
+}
+
+/* Generic endpoint settings; see openai-compatible-provider-plan.md. */
+.nexus-compatible-modal .setting-item-control {
+    min-width: 0;
+}
+
+.nexus-compatible-modal .nexus-compatible-url-input {
+    width: 300px;
+    max-width: 100%;
+}
+
+.nexus-compatible-endpoint {
+    margin-top: var(--space-m);
+}
+
+.nexus-compatible-endpoint .setting-item {
+    padding-top: 0;
+    padding-bottom: var(--space-s);
+    border-top: none;
+}
+
+.nexus-compatible-address {
+    overflow-wrap: anywhere;
+}
+
+.nexus-compatible-feedback {
+    margin-bottom: var(--space-m);
+}
+
+.nexus-compatible-manual {
+    margin-top: var(--space-l);
+}
+
+.nexus-compatible-modal .nexus-compatible-context-input {
+    width: 120px;
+    max-width: 100%;
+}
+
+/* The field, Check and toggle keep their width; the description wraps beside them. */
+.nexus-compatible-modal .nexus-compatible-model .setting-item-control {
+    flex-shrink: 0;
+}
+
+/* Keep the window line and the check note stacked even when a theme or another
+   plugin makes every setting description a flex row. */
+.nexus-compatible-modal .nexus-compatible-model .setting-item-description {
+    display: block;
+}
+
+.nexus-compatible-check {
+    margin-top: var(--space-xs);
+}
+
+.nexus-compatible-check.mod-warning {
+    color: var(--text-warning);
+}
+
+.nexus-compatible-check .nexus-compatible-use-limit {
+    margin-left: var(--space-s);
+}
+
+.nexus-compatible-manual summary {
+    cursor: pointer;
+    color: var(--text-muted);
+}
+
+.nexus-compatible-modal .llm-provider-status-container {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-m);
+    margin-top: var(--space-l);
+}
+
+body.is-mobile .nexus-compatible-modal > .provider-modal-content > .setting-item,
+body.is-mobile .nexus-compatible-modal .nexus-compatible-model {
+    flex-wrap: wrap;
+}
+
+body.is-mobile .nexus-compatible-modal > .provider-modal-content > .setting-item .setting-item-control {
+    width: 100%;
+}
+
+body.is-mobile .nexus-compatible-modal input {
+    min-height: 44px;
+    max-width: 100%;
+}
+
+body.is-mobile .nexus-compatible-modal button {
+    min-height: 44px;
+}
+
 .llm-provider-model-row {
     display: flex;
     align-items: center;
@@ -2780,6 +3578,17 @@ a:hover {
     font-weight: bold;
 }
 
+.model-item.is-unavailable .llm-provider-model-name {
+    color: var(--text-muted);
+}
+
+.llm-provider-model-unavailable {
+    display: block;
+    font-size: var(--font-ui-smaller);
+    font-weight: normal;
+    color: var(--text-faint);
+}
+
 .llm-provider-description-input {
     flex: 1;
 }
@@ -2791,6 +3600,42 @@ a:hover {
     border-radius: 4px;
     background-color: var(--background-primary);
     color: var(--text-normal);
+}
+
+.llm-provider-modal .llm-provider-key-setting .llm-provider-input {
+    min-width: 0;
+}
+
+.llm-provider-modal .llm-provider-key-setting .setting-item-control > button {
+    flex: 0 0 auto;
+    width: auto;
+}
+
+body.is-mobile .llm-provider-modal .llm-provider-key-setting {
+    flex-direction: column;
+    align-items: stretch;
+}
+
+body.is-mobile .llm-provider-modal .llm-provider-key-setting .setting-item-control {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+    gap: var(--space-s);
+}
+
+body.is-mobile .llm-provider-modal .llm-provider-key-setting .llm-provider-input {
+    flex: 0 0 auto;
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 100%;
+    min-height: 44px;
+}
+
+body.is-mobile .llm-provider-modal .llm-provider-key-setting .setting-item-control > button {
+    align-self: flex-start;
+    max-width: 100%;
+    min-height: 44px;
 }
 
 .llm-provider-input.validating {
@@ -3461,16 +4306,16 @@ body.is-mobile .message-action-btn.message-branch-next {
 /* CHAT SETTINGS MODAL STYLES */
 /* =========================== */
 
-.chat-settings-modal {
-    padding: 20px;
-    min-width: 500px;
-    max-width: 600px;
+.modal.chat-settings-modal {
+    width: 600px;
+    max-width: calc(100vw - 40px);
 }
 
-.chat-settings-modal h2 {
-    margin-top: 0;
-    margin-bottom: 20px;
-    color: var(--text-normal);
+.chat-settings-save-status {
+    flex: 1 1 auto;
+    margin: 0;
+    color: var(--text-muted);
+    font-size: var(--font-ui-small);
 }
 
 /* =========================== */
@@ -3812,28 +4657,6 @@ body.is-mobile .message-action-btn.message-branch-next {
 }
 
 /* ===========================================
-   Chat Settings Modal - Complete Styling
-   =========================================== */
-
-/* Header */
-.chat-settings-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 20px;
-}
-
-.chat-settings-header h2 {
-    margin: 0;
-}
-
-/* Button Containers */
-.chat-settings-buttons {
-    display: flex;
-    gap: 8px;
-}
-
-/* ===========================================
    Note Picker Modal - Complete Styling
    =========================================== */
 
@@ -3907,24 +4730,6 @@ body.is-mobile .message-action-btn.message-branch-next {
 }
 
 /* ===========================================
-   Thinking Section - New Styling
-   =========================================== */
-
-.thinking-settings-section {
-    margin-top: 16px;
-    padding-top: 16px;
-    border-top: 1px solid var(--background-modifier-border);
-}
-
-/* Effort slider label */
-.thinking-effort-value {
-    min-width: 60px;
-    text-align: center;
-    font-weight: 500;
-    margin-left: 8px;
-}
-
-/* ===========================================
    Generic Utility Classes
    =========================================== */
 
@@ -3934,16 +4739,10 @@ body.is-mobile .message-action-btn.message-branch-next {
 }
 
 /* ===========================================
-   Chat Settings Renderer - Shared Component
+   Section boxes (csr-section)
+   Remaining consumer: DataTab (Export, Storage, Maintenance).
    =========================================== */
 
-.chat-settings-renderer {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-m);
-}
-
-/* Section boxes */
 .csr-section {
     background: var(--background-secondary);
     border-radius: var(--radius-m);
@@ -3969,16 +4768,6 @@ body.is-mobile .message-action-btn.message-branch-next {
     gap: var(--space-xxs);
 }
 
-.csr-info-icon {
-    cursor: help;
-    opacity: 0.6;
-    font-size: 11px;
-}
-
-.csr-info-icon:hover {
-    opacity: 1;
-}
-
 .csr-section-content {
     padding: var(--space-s) var(--space-m) var(--space-m);
 }
@@ -3994,126 +4783,6 @@ body.is-mobile .message-action-btn.message-branch-next {
 
 .csr-section-content .setting-item:last-child {
     padding-bottom: 0;
-}
-
-/* Effort slider row */
-.csr-effort-row {
-    padding-left: var(--space-s);
-    border-left: 2px solid var(--background-modifier-border);
-    margin-top: var(--space-xs);
-}
-
-.csr-effort-value {
-    min-width: 50px;
-    text-align: center;
-    font-weight: 500;
-    font-size: 12px;
-    color: var(--text-muted);
-    margin-left: var(--space-s);
-}
-
-.csr-temp-value {
-    min-width: 30px;
-    text-align: center;
-    font-weight: 500;
-    font-size: 12px;
-    color: var(--text-muted);
-    margin-left: var(--space-s);
-}
-
-.csr-provider-warning {
-    margin-top: var(--space-s);
-    padding: var(--space-s) var(--space-m);
-    border: 1px solid var(--background-modifier-border);
-    border-left: 3px solid var(--text-warning);
-    border-radius: var(--radius-s);
-    background: var(--background-primary);
-}
-
-.csr-provider-warning-title {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-warning);
-    margin-bottom: var(--space-xxs);
-}
-
-.csr-provider-warning-text {
-    font-size: 12px;
-    line-height: 1.4;
-    color: var(--text-muted);
-}
-
-/* Context notes */
-.csr-notes-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: var(--space-s) 0 var(--space-xs);
-    margin-top: var(--space-xs);
-    border-top: 1px solid var(--background-modifier-border);
-}
-
-.csr-notes-header span {
-    font-size: 13px;
-    color: var(--text-normal);
-}
-
-.csr-add-btn {
-    background: transparent;
-    border: 1px solid var(--background-modifier-border);
-    border-radius: var(--radius-s);
-    padding: var(--space-xxs) var(--space-s);
-    font-size: 11px;
-    color: var(--text-muted);
-    cursor: pointer;
-}
-
-.csr-add-btn:hover {
-    background: var(--background-modifier-hover);
-    color: var(--text-normal);
-}
-
-.csr-notes-list {
-    margin-top: var(--space-xs);
-}
-
-.csr-notes-empty {
-    font-size: 12px;
-    color: var(--text-faint);
-    padding: var(--space-xs) 0;
-}
-
-.csr-note-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: var(--space-xs) var(--space-s);
-    background: var(--background-primary);
-    border-radius: var(--radius-s);
-    margin-bottom: var(--space-xs);
-}
-
-.csr-note-path {
-    font-size: 12px;
-    color: var(--text-normal);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    flex: 1;
-}
-
-.csr-note-remove {
-    background: transparent;
-    border: none;
-    color: var(--text-muted);
-    cursor: pointer;
-    padding: 0 var(--space-xs);
-    font-size: 16px;
-    line-height: 1;
-}
-
-.csr-note-remove:hover {
-    color: var(--text-error);
 }
 
 /* ===========================================
@@ -4266,25 +4935,6 @@ body.is-mobile .message-action-btn.message-branch-next {
     text-overflow: ellipsis;
 }
 
-/* Status badges */
-.nexus-status-badge {
-    font-size: 0.7rem;
-    padding: 2px 8px;
-    border-radius: 10px;
-    margin-left: auto;
-    flex-shrink: 0;
-}
-
-.nexus-status-badge.configured {
-    background: var(--background-modifier-success);
-    color: var(--text-on-accent);
-}
-
-.nexus-status-badge.not-configured {
-    color: var(--text-muted);
-    background: var(--background-modifier-border);
-}
-
 /* Provider defaults section */
 .nexus-provider-defaults {
     background: var(--background-secondary);
@@ -4301,250 +4951,6 @@ body.is-mobile .message-action-btn.message-branch-next {
     color: var(--text-muted);
     margin: 24px 0 8px 0;
     padding: 0 4px;
-}
-
-/* Get Started intro section */
-.nexus-intro {
-    margin-bottom: 16px;
-}
-
-.nexus-intro-desc {
-    color: var(--text-muted);
-    line-height: 1.6;
-    margin-bottom: 20px;
-}
-
-.nexus-capabilities h4 {
-    margin: 0 0 12px 0;
-    font-size: 0.95em;
-}
-
-.nexus-capability-list {
-    list-style: none;
-    padding: 0;
-    margin: 0;
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px 16px;
-}
-
-@media (max-width: 500px) {
-    .nexus-capability-list {
-        grid-template-columns: 1fr;
-    }
-}
-
-.nexus-capability-list li {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 0.9em;
-    color: var(--text-normal);
-}
-
-.nexus-cap-icon {
-    font-size: 1.1em;
-    width: 24px;
-    text-align: center;
-    flex-shrink: 0;
-}
-
-.nexus-divider {
-    border: none;
-    border-top: 1px solid var(--background-modifier-border);
-    margin: 24px 0;
-}
-
-/* Get Started setup paths */
-.nexus-setup-paths {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 16px;
-    margin: 24px 0;
-}
-
-@media (max-width: 500px) {
-    .nexus-setup-paths {
-        grid-template-columns: 1fr;
-    }
-}
-
-.nexus-setup-path {
-    padding: 24px;
-    border: 1px solid var(--background-modifier-border);
-    border-radius: 8px;
-    cursor: pointer;
-    text-align: center;
-    transition: all 0.15s ease;
-}
-
-.nexus-setup-path:hover {
-    border-color: var(--interactive-accent);
-    background: var(--background-modifier-hover);
-}
-
-.nexus-setup-path-icon {
-    font-size: 2rem;
-    margin-bottom: 12px;
-}
-
-.nexus-setup-path-title {
-    font-weight: 600;
-    margin-bottom: 4px;
-}
-
-.nexus-setup-path-desc {
-    color: var(--text-muted);
-    font-size: 0.85em;
-}
-
-/* MCP config output */
-.nexus-mcp-output {
-    background: var(--background-primary-alt);
-    padding: 16px;
-    border-radius: 6px;
-    overflow-x: auto;
-    font-family: var(--font-monospace);
-    font-size: 0.85em;
-    white-space: pre-wrap;
-    word-break: break-all;
-}
-
-/* MCP config input */
-.nexus-mcp-input {
-    width: 100%;
-    font-family: var(--font-monospace);
-    font-size: 0.85em;
-}
-
-/* Config path display */
-.nexus-config-path {
-    background: var(--background-primary-alt);
-    padding: 12px 16px;
-    border-radius: 6px;
-    margin-bottom: 12px;
-}
-
-.nexus-config-path code {
-    font-family: var(--font-monospace);
-    font-size: 0.9em;
-    word-break: break-all;
-}
-
-/* Setup steps */
-.nexus-setup-step {
-    margin-bottom: 24px;
-    padding-bottom: 16px;
-    border-bottom: 1px solid var(--background-modifier-border);
-}
-
-.nexus-setup-step:last-child {
-    border-bottom: none;
-}
-
-.nexus-setup-step h4 {
-    margin: 0 0 8px 0;
-}
-
-/* Setup instructions list */
-.nexus-setup-instructions {
-    margin: 12px 0;
-    padding-left: 24px;
-}
-
-.nexus-setup-instructions li {
-    margin-bottom: 8px;
-    line-height: 1.5;
-}
-
-/* MCP Setup - Compact Row Layout */
-.nexus-mcp-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 12px 16px;
-    background: var(--background-secondary);
-    border-radius: 8px;
-    margin-top: 12px;
-}
-
-.nexus-mcp-status {
-    font-weight: 500;
-    color: var(--text-muted);
-}
-
-.nexus-mcp-status.nexus-mcp-warning {
-    color: var(--text-error);
-}
-
-.nexus-mcp-status.nexus-mcp-success {
-    color: var(--text-success);
-}
-
-.nexus-mcp-actions {
-    display: flex;
-    gap: 8px;
-}
-
-.nexus-mcp-actions button {
-    padding: 6px 12px;
-    border-radius: 4px;
-    font-size: 0.85em;
-}
-
-.nexus-mcp-help {
-    color: var(--text-muted);
-    font-size: 0.85em;
-    margin: 8px 0 0 0;
-}
-
-.nexus-mcp-node-warning {
-    border: 1px solid var(--background-modifier-error);
-    margin-bottom: 4px;
-}
-
-/* Manual Config Section */
-.nexus-manual-config {
-    margin-top: 16px;
-}
-
-.nexus-manual-config h4 {
-    margin: 0 0 8px 0;
-    font-size: 1em;
-    color: var(--text-normal);
-}
-
-.nexus-config-code {
-    background: var(--background-primary-alt);
-    border: 1px solid var(--background-modifier-border);
-    border-radius: var(--radius-s);
-    padding: 12px;
-    margin: 8px 0;
-    overflow-x: auto;
-    font-size: 0.85em;
-}
-
-.nexus-config-code code {
-    font-family: var(--font-monospace);
-    white-space: pre;
-}
-
-.nexus-manual-config .nexus-config-path {
-    margin-top: 12px;
-    background: transparent;
-    padding: 0;
-    border-radius: 0;
-}
-
-.nexus-manual-config .nexus-config-path a {
-    color: var(--text-accent);
-    text-decoration: none;
-    font-family: var(--font-monospace);
-    font-size: 0.85em;
-}
-
-.nexus-manual-config .nexus-config-path a:hover {
-    text-decoration: underline;
 }
 
 /* Reasoning - Compact Inline */
@@ -4606,7 +5012,7 @@ body.is-mobile .message-action-btn.message-branch-next {
 .nexus-error {
     color: var(--text-error);
     padding: 16px;
-    background: var(--background-modifier-error);
+    background: rgba(var(--background-modifier-error-rgb), 0.1);
     border-radius: 6px;
 }
 
@@ -5613,6 +6019,14 @@ body.is-mobile .message-content {
     text-align: left;
     font-size: 16px;
     line-height: 1.5;
+}
+
+/* Thinking block - same left-alignment guard as .message-content; it is a
+   sibling of .message-content inside the bubble, so it needs its own rule */
+body.is-mobile .message-reasoning,
+body.is-mobile .message-reasoning-summary,
+body.is-mobile .message-reasoning-content {
+    text-align: left;
 }
 
 /* Mobile: conversation action buttons always visible */
@@ -6993,6 +7407,12 @@ body.is-mobile .nexus-branch-task {
     font-weight: bold;
 }
 
+.oauth-reconnect-hint {
+    margin: 0 0 var(--space-xs, 4px);
+    color: var(--text-error);
+    font-size: var(--font-ui-small);
+}
+
 .oauth-disconnect-btn {
     font-size: var(--font-ui-smaller);
     color: var(--text-muted);
@@ -7016,14 +7436,14 @@ body.is-mobile .nexus-branch-task {
 
 /* CLI status banner (for statusOnly secondary providers like Gemini CLI, Claude Code) */
 .cli-status-banner {
-    margin-bottom: var(--space-sm, 8px);
+    margin-bottom: var(--space-s);
 }
 
 .cli-status-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: var(--space-xs, 4px) var(--space-sm, 8px);
+    padding: var(--space-xs, 4px) var(--space-s);
     border-radius: var(--radius-s);
     background-color: var(--background-secondary);
     border: 1px solid var(--background-modifier-border);
@@ -7043,7 +7463,7 @@ body.is-mobile .nexus-branch-task {
 
 .cli-status-check-btn {
     font-size: var(--font-ui-smaller);
-    padding: var(--space-xs, 4px) var(--space-sm, 8px);
+    padding: var(--space-xs, 4px) var(--space-s);
     cursor: pointer;
 }
 
@@ -7054,8 +7474,8 @@ body.is-mobile .nexus-branch-task {
 
 /* Device code inline display */
 .oauth-device-code-container {
-    margin: var(--space-3) 0;
-    padding: var(--space-3);
+    margin: var(--space-m) 0;
+    padding: var(--space-m);
     background: var(--background-secondary);
     border-radius: var(--radius-m);
     border: 1px solid var(--background-modifier-border);
@@ -7068,14 +7488,36 @@ body.is-mobile .nexus-branch-task {
 .oauth-device-code-instruction {
     color: var(--text-muted);
     font-size: 0.85em;
-    margin: 0 0 var(--space-2) 0;
+    margin: 0 0 var(--space-s) 0;
 }
 
 .oauth-device-code-row {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
-    margin-bottom: var(--space-2);
+    flex-wrap: wrap;
+    min-width: 0;
+    gap: var(--space-s);
+    margin-bottom: var(--space-s);
+}
+
+.oauth-device-code-container {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+}
+
+.oauth-device-code-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-s);
+    max-width: 100%;
+}
+
+.oauth-device-code-actions button,
+.oauth-device-code-row > button {
+    max-width: 100%;
+    white-space: normal;
 }
 
 .oauth-device-code-value {
@@ -7091,6 +7533,10 @@ body.is-mobile .nexus-branch-task {
     color: var(--text-faint);
     font-size: 0.8em;
     margin: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    min-width: 0;
+    flex: 1 1 100%;
 }
 
 /* Consent modal */
@@ -7356,6 +7802,12 @@ body.is-mobile .nexus-branch-task {
     line-height: 1.35;
 }
 
+.nexus-task-board-card-actions {
+    display: flex;
+    flex-shrink: 0;
+    gap: var(--space-xs);
+}
+
 .nexus-task-board-card-meta {
     margin-top: var(--space-xs);
 }
@@ -7614,7 +8066,7 @@ body.is-mobile .nexus-task-board-shell {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: var(--space-3, 12px);
+    gap: var(--space-m);
 }
 
 .nexus-ingest-drop-overlay-icon {
@@ -7646,14 +8098,14 @@ body.is-mobile .nexus-task-board-shell {
 .nexus-ingest-progress-container {
     display: flex;
     flex-direction: column;
-    gap: var(--space-1, 4px);
+    gap: var(--space-xs);
 }
 
 .nexus-ingest-progress-banner {
     display: flex;
     align-items: center;
-    gap: var(--space-2, 8px);
-    padding: var(--space-2, 8px) var(--space-3, 12px);
+    gap: var(--space-s);
+    padding: var(--space-s) var(--space-m);
     background-color: var(--background-secondary);
     border-bottom: 1px solid var(--background-modifier-border);
     min-height: 44px;
@@ -7761,11 +8213,11 @@ body.is-mobile .nexus-task-board-shell {
 .nexus-ingest-confirm-file-info {
     display: flex;
     align-items: center;
-    gap: var(--space-3, 12px);
-    padding: var(--space-3, 12px);
+    gap: var(--space-m);
+    padding: var(--space-m);
     background-color: var(--background-secondary);
     border-radius: var(--radius-m);
-    margin-bottom: var(--space-4, 16px);
+    margin-bottom: var(--space-l);
 }
 
 .nexus-ingest-confirm-file-icon {
@@ -7798,7 +8250,7 @@ body.is-mobile .nexus-task-board-shell {
 }
 
 .nexus-ingest-confirm-options {
-    margin-bottom: var(--space-4, 16px);
+    margin-bottom: var(--space-l);
 }
 
 .nexus-ingest-confirm-hidden {
@@ -7806,16 +8258,16 @@ body.is-mobile .nexus-task-board-shell {
 }
 
 .nexus-ingest-confirm-vision-settings {
-    padding-left: var(--space-3, 12px);
+    padding-left: var(--space-m);
     border-left: 2px solid var(--background-modifier-border);
-    margin-top: var(--space-2, 8px);
+    margin-top: var(--space-s);
 }
 
 .nexus-ingest-confirm-buttons {
     display: flex;
     justify-content: flex-end;
-    gap: var(--space-2, 8px);
-    padding-top: var(--space-3, 12px);
+    gap: var(--space-s);
+    padding-top: var(--space-m);
     border-top: 1px solid var(--background-modifier-border);
 }
 
@@ -7879,9 +8331,31 @@ body.is-mobile .nexus-task-board-shell {
 .tool-status-text-failed {
   position: absolute;
   inset: 0;
-  display: flex;
-  align-items: center;
+  /* Single line, centered via line-height (matches .tool-status-slot height).
+     No ellipsis: ToolStatusLine streams the text word-by-word and follows the
+     newest word via scrollLeft when the line outgrows the row, so overflow
+     stays hidden but nothing is truncated. Once the reveal ends, a line that
+     does not fit carousels via the track's transform. */
+  line-height: 1.46em;
+  white-space: nowrap;
+  overflow: hidden;
   transition: transform 0.2s ease-out, opacity 0.2s ease-out;
+}
+
+/* The track owns the horizontal loop; the slot keeps its enter/exit slide. */
+.tool-status-track {
+  display: inline-flex;
+  width: max-content;
+  vertical-align: top;
+}
+
+.tool-status-text-inner {
+  display: inline-block;
+  flex: none;
+  /* Top-aligned, not baseline: an inline-block on the baseline can grow the
+     line box past the row's fixed height and push the text into the clip. */
+  vertical-align: top;
+  white-space: nowrap;
 }
 
 /* Slot-machine animation states */
@@ -7906,8 +8380,10 @@ body.is-mobile .nexus-task-board-shell {
   opacity: 0;
 }
 
-/* Shimmer animation for active/present status */
-.tool-status-text-present {
+/* Shimmer animation for active/present status. Painted on the inner element
+   so the gradient travels with the text when the carousel is running — a
+   background clipped to the slot would stay put while the words slid past. */
+.tool-status-text-present .tool-status-text-inner {
   background: linear-gradient(
     90deg,
     var(--text-muted) 0%,
@@ -7918,8 +8394,25 @@ body.is-mobile .nexus-task-board-shell {
   );
   background-size: 200% 100%;
   -webkit-background-clip: text;
+  background-clip: text;
   -webkit-text-fill-color: transparent;
   animation: shimmer-sweep 2s linear infinite;
+}
+
+/* Two equal copies, each with trailing space: the second reaches the first's
+   starting position exactly at the lap boundary. No holds or visible rewind.
+   Shimmer stays on the text, so a tense change leaves this loop untouched. */
+.tool-status-track.tool-status-marquee {
+  animation: tool-status-marquee var(--tool-status-marquee-duration, 6s) linear infinite;
+}
+
+.tool-status-marquee > .tool-status-text-inner {
+  margin-inline-end: var(--space-xl);
+}
+
+@keyframes tool-status-marquee {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
 }
 
 @keyframes shimmer-sweep {
@@ -7958,12 +8451,34 @@ body.is-mobile .nexus-task-board-shell {
   white-space: nowrap;
 }
 
+/* During a mid-stream pause, keep the status visually attached to the current
+   assistant message without crowding its final line. The initial empty loading
+   state remains flush because its continuation wrapper is the first child. */
+.message-content > .ai-loading-continuation:not(:first-child) {
+  margin-top: var(--space-s);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .tool-status-text-present {
+  .tool-status-text-present .tool-status-text-inner {
     animation: none;
     -webkit-text-fill-color: initial;
     background: none;
     color: var(--text-normal);
+  }
+
+  /* No carousel for motion-sensitive readers — ToolStatusLine skips it too;
+     the slot's `title` attribute carries the full text instead. */
+  .tool-status-track.tool-status-marquee {
+    animation: none;
+    transform: none;
+  }
+
+  .tool-status-marquee > .tool-status-text-inner {
+    margin-inline-end: 0;
+  }
+
+  .tool-status-marquee > [aria-hidden="true"] {
+    display: none;
   }
 
   .tool-status-text-present.entering,
@@ -7980,6 +8495,17 @@ body.is-mobile .nexus-task-board-shell {
      percentage number and the aria-label ("danger") carry the meaning;
      color is a visual reinforcement, not the sole indicator (WCAG 1.4.1). */
   .context-badge-danger {
+    animation: none;
+  }
+
+  /* Live voice composer: disable the continuous dot pulse, waveform bars,
+     and connecting spinner for motion-sensitive users. The session dot
+     keeps its color and the ToolStatusBar text + button aria-label carry
+     the state meaning, so motion is a reinforcement, not the sole indicator
+     (WCAG 1.4.1). */
+  .chat-live-dot,
+  .chat-live-wave-bar,
+  .chat-input-live-connecting .chat-live-waveform::before {
     animation: none;
   }
 }
@@ -8001,9 +8527,8 @@ body.is-mobile .nexus-task-board-shell {
   gap: 8px;
 }
 
-/* Status bar action icons — ported from .mock-device--glass
-   .tool-status-{task,inspect,compact}-icon (mockup line 2110) and their
-   svg children (line 2123). 24x24 buttons with 16x16 svgs. */
+/* Status bar action icons — the task/inspect/compact buttons: 24x24 buttons
+   with 16x16 svgs. */
 /* Flat icon buttons — no raised appearance, just the icon as the target.
    Override Obsidian's default button styling (background, border, shadow). */
 .tool-status-row--meta button {
@@ -8045,8 +8570,7 @@ body.is-mobile .nexus-task-board-shell {
   overflow: hidden;
 }
 
-/* Tool status cost readout — ported from .mock-device--glass .tool-status-cost
-   (mockup line 2087). 16px to match the optimized tool-status-bar typography. */
+/* Tool status cost readout — 16px to match the tool-status-bar typography. */
 .tool-status-cost {
   font-size: 16px;
   line-height: 1;
@@ -8054,9 +8578,8 @@ body.is-mobile .nexus-task-board-shell {
   margin-right: 8px;
 }
 
-/* Context Badge — ported from .mock-device--glass .context-badge
-   (mockup line 2098). 16px font, fixed 56px width so the badge has a
-   stable footprint regardless of percentage digit count. */
+/* Context Badge — 16px font, fixed 56px width so the badge has a stable
+   footprint regardless of percentage digit count. */
 .context-badge {
   font-size: 16px;
   font-weight: 600;
@@ -8906,4 +9429,188 @@ body.is-mobile .nexus-task-board-shell {
         max-height: none;
         overflow: visible;
     }
+}
+
+/* Read-aloud progress modal. Reuses the live-voice .chat-live-dot +
+   .chat-live-waveform / .chat-live-wave-bar visuals (animations + their
+   prefers-reduced-motion handling are defined with those classes). All width
+   overrides are SCOPED to the read-aloud context so the shared live-voice
+   rules used elsewhere are untouched. */
+
+/* Constrain the modal FRAME (not just contentEl) so it renders at a sensible
+   centered width instead of full-screen-wide. min() caps it to the viewport on
+   narrow/mobile screens so it never overflows. */
+.read-aloud-progress-modal {
+    width: min(520px, 100%);
+    max-width: 100%;
+}
+
+.read-aloud-progress-visual {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    margin: var(--space-m) 0;
+}
+
+/* Make the 24 bars span the waveform edge-to-edge. The shared
+   .chat-live-wave-bar caps growth at max-width:8px (fine for the narrow chat
+   input), so in this wider modal we spread the bars (space-between) AND raise
+   the per-bar cap so they thicken into a proper full-width waveform. */
+.read-aloud-progress .chat-live-waveform {
+    justify-content: space-between;
+}
+
+.read-aloud-progress .chat-live-wave-bar {
+    max-width: 12px;
+}
+
+.read-aloud-progress-status {
+    color: var(--text-muted);
+    font-size: 13px;
+}
+
+/* ── baseManager: the off-screen host `base analyze` renders into ────────────
+   Executing a .base means letting Obsidian render it, and Obsidian's
+   QueryController refuses to run a query whose container is not shown — it
+   gates on isShown(), i.e. !!offsetParent, and otherwise waits for insertion
+   forever. A detached container, or display:none, therefore hangs rather than
+   producing rows. Anything that keeps a layout box works, so the host is a 1x1
+   box parked off-screen: laid out (so the query runs), invisible (so nothing
+   flickers), and inert (so it cannot receive input). It exists for ~90 ms per
+   call and is removed in a finally. */
+.nexus-base-analyze-host {
+    position: absolute;
+    left: -10000px;
+    top: 0;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    pointer-events: none;
+}
+
+/* Instructions library uses the existing settings/card/boxed-section primitives. */
+.nexus-instruction-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-m);
+    margin: var(--space-l) 0;
+}
+.nexus-instruction-filters .setting-item {
+    flex: 1 1 180px;
+    border: none;
+    padding: var(--space-xs) 0;
+}
+.nexus-instruction-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-s);
+    align-items: center;
+    margin-top: var(--space-m);
+    color: var(--text-muted);
+    font-size: var(--font-ui-smaller);
+}
+.nexus-instruction-badge {
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    padding: var(--space-xxs) var(--space-s);
+    background: var(--background-secondary);
+    font-size: var(--font-ui-smaller);
+}
+.nexus-instruction-error {
+    padding: var(--space-m);
+    margin-top: var(--space-m);
+    color: var(--text-error);
+    background: rgba(var(--background-modifier-error-rgb), 0.1);
+    border-radius: var(--radius-s);
+    overflow-wrap: anywhere;
+}
+.nexus-instruction-error-hidden { display: none; }
+.nexus-instruction-resource,
+.nexus-workflow-attachment {
+    display: flex;
+    gap: var(--space-m);
+    align-items: center;
+    justify-content: space-between;
+    padding: var(--space-s) 0;
+    border-bottom: 1px solid var(--background-modifier-border);
+}
+.nexus-instruction-resource code { overflow-wrap: anywhere; }
+.nexus-instruction-source-summary { margin-top: var(--space-xl); }
+.nexus-workflow-tool-preview {
+    margin-top: var(--space-l);
+    padding: var(--space-m);
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    overflow-wrap: anywhere;
+}
+body.is-mobile .nexus-instruction-filters .setting-item { flex-basis: 100%; }
+body.is-mobile .nexus-instruction-resource button,
+body.is-mobile .nexus-workflow-attachment button { min-height: 44px; }
+
+/* Unified reasoning disclosure: runtime activity and local reading intent are independent. */
+.message-reasoning {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  padding: 0;
+  overflow: hidden;
+}
+.message-reasoning[hidden], .reasoning-catch-up[hidden] { display: none; }
+.message-reasoning-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-s);
+  min-height: 48px;
+  padding: var(--space-s) var(--space-m);
+  font-style: normal;
+}
+.message-reasoning-summary:hover { background: var(--background-modifier-hover); }
+.message-reasoning-summary:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: -3px; }
+.message-reasoning .thinking-loader { flex: 1; min-width: 0; font-style: normal; align-items: center; }
+.message-reasoning .thinking-loader:not(.is-settled) .thinking-loader-text {
+  background: linear-gradient(110deg, var(--text-muted) 0%, var(--text-muted) 39%, var(--text-normal) 49%, var(--text-muted) 59%, var(--text-muted) 100%);
+  background-size: 250% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  animation: nexus-reasoning-sweep 3.4s ease-in-out infinite;
+}
+.message-reasoning .thinking-loader:not(.is-settled) .thinking-loader-icon { animation: nexus-reasoning-pulse 2.8s ease-in-out infinite; }
+.reasoning-chevron { display: inline-flex; transition: transform 180ms ease; }
+.reasoning-chevron svg { width: 16px; height: 16px; }
+.message-reasoning[open] .reasoning-chevron { transform: rotate(90deg); }
+.reasoning-panel { position: relative; padding: 0 var(--space-m) var(--space-m); }
+.message-reasoning-content {
+  max-height: 240px;
+  overflow-y: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  border-top: 1px solid var(--background-modifier-border);
+  padding: var(--space-m) var(--space-s) 52px 0;
+  line-height: 1.65;
+  opacity: 1;
+  scrollbar-width: thin;
+}
+.reasoning-catch-up {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: var(--space-m);
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 50%;
+  background: var(--background-primary-alt);
+  color: var(--text-normal);
+}
+@keyframes nexus-reasoning-sweep { 0%, 12% { background-position: 100% 0; } 82%, 100% { background-position: 0% 0; } }
+@keyframes nexus-reasoning-pulse { 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) {
+  .message-reasoning .thinking-loader:not(.is-settled) .thinking-loader-text { animation: none; background: none; color: var(--text-muted); -webkit-text-fill-color: currentColor; }
+  .message-reasoning .thinking-loader:not(.is-settled) .thinking-loader-icon { animation: none; }
+  .reasoning-chevron { transition: none; }
 }

@@ -86,13 +86,6 @@ interface WebLLMInitProgressReport {
   text?: string;
 }
 
-interface WebLLMChatCompletionMessageParam {
-  role: string;
-  content: string;
-  name?: string;
-  tool_call_id?: string;
-}
-
 interface WebLLMChoice {
   message?: {
     content?: string;
@@ -295,7 +288,10 @@ async function loadWebLLM(): Promise<WebLLMLibrary> {
   try {
     // Dynamic import from jsDelivr's esm.run service
     // This serves ESM modules that work in browser contexts
-    const imported: unknown = await import('https://esm.run/@mlc-ai/web-llm');
+    // Pinned to match the model WASM version in WebLLMModels.ts (v0_2_80) and
+    // the worker import — an unpinned 'latest' would run whatever upstream
+    // publishes, in the renderer, with vault access.
+    const imported: unknown = await import('https://esm.run/@mlc-ai/web-llm@0.2.80');
     if (!isWebLLMLibrary(imported)) {
       throw new Error('CreateMLCEngine not found in module');
     }
@@ -588,7 +584,7 @@ export class WebLLMEngine {
       await this.resetChat();
 
       const response = await this.engine.chat.completions.create({
-        messages: messages as WebLLMChatCompletionMessageParam[],
+        messages: messages,
         temperature: options?.temperature ?? 0.5,
         max_tokens: options?.maxTokens ?? 2048,
         top_p: options?.topP ?? 0.95,
@@ -693,7 +689,7 @@ export class WebLLMEngine {
       // Wrap stream creation in try-catch to capture WebGPU errors
       try {
         const stream = (await this.engine.chat.completions.create({
-          messages: messages as WebLLMChatCompletionMessageParam[],
+          messages: messages,
           temperature: options?.temperature ?? 0.5,
           max_tokens: options?.maxTokens ?? 2048,
           top_p: options?.topP ?? 0.95,

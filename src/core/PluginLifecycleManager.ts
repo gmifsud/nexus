@@ -14,6 +14,7 @@ import { Settings } from '../settings';
 import { ServiceRegistrar } from './services/ServiceRegistrar';
 import { MaintenanceCommandManager } from './commands/MaintenanceCommandManager';
 import { InlineEditCommandManager } from './commands/InlineEditCommandManager';
+import { ReadAloudCommandManager } from './commands/ReadAloudCommandManager';
 import { ChatUIManager } from './ui/ChatUIManager';
 import { TaskBoardUIManager } from './ui/TaskBoardUIManager';
 import { BackgroundProcessor } from './background/BackgroundProcessor';
@@ -23,14 +24,10 @@ import { VaultIngestionManager } from './ingest/VaultIngestionManager';
 import type { ServiceCreationContext } from './services/ServiceDefinitions';
 import type { HybridStorageAdapter } from '../database/adapters/HybridStorageAdapter';
 import type { ChatTraceService } from '../services/chat/ChatTraceService';
+import type { RouterState } from '../settings/SettingsRouter';
 
 // Type-only import to avoid bundling Node.js dependencies on mobile
 type MCPConnectorType = import('../connector').MCPConnector;
-
-// Interface for services with storage state management
-interface StateManager {
-    saveState(): Promise<void>;
-}
 
 /**
  * Extended Plugin interface with required service methods
@@ -64,6 +61,7 @@ export interface PluginLifecycleConfig {
 export class PluginLifecycleManager {
     private config: PluginLifecycleConfig;
     private isInitialized = false;
+    private shuttingDown = false;
     private startTime: number = Date.now();
     private serviceRegistrar: ServiceRegistrar;
     private commandManager: MaintenanceCommandManager;
@@ -72,11 +70,16 @@ export class PluginLifecycleManager {
     private backgroundProcessor: BackgroundProcessor;
     private settingsTabManager: SettingsTabManager;
     private inlineEditCommandManager: InlineEditCommandManager;
+    private readAloudCommandManager: ReadAloudCommandManager;
     private vaultIngestionManager: VaultIngestionManager;
     private embeddingManager: EmbeddingManager | null = null;
+    private embeddingStateUnsubscribe: (() => void) | null = null;
 
     // Pending timer handles for cleanup on shutdown
     private pendingTimers: number[] = [];
+    private shutdownPromise: Promise<void> | null = null;
+    private backgroundInitialization: Promise<void> | null = null;
+    private sqliteInitialization: Promise<void> | null = null;
 
     constructor(config: PluginLifecycleConfig) {
         this.config = config;
@@ -145,6 +148,11 @@ export class PluginLifecycleManager {
             getService: (name, timeoutMs) => this.serviceRegistrar.getService(name, timeoutMs)
         });
 
+        this.readAloudCommandManager = new ReadAloudCommandManager({
+            plugin: config.plugin,
+            app: config.app
+        });
+
         this.vaultIngestionManager = new VaultIngestionManager({
             plugin: config.plugin,
             app: config.app,
@@ -156,6 +164,7 @@ export class PluginLifecycleManager {
      * Initialize plugin - called from onload()
      */
     async initialize(): Promise<void> {
+        if (this.shuttingDown) return;
         try {
             // PHASE 1: Foundation - Service container and settings already created by main.ts
 
@@ -164,11 +173,14 @@ export class PluginLifecycleManager {
 
             // PHASE 3: Register ChatView EARLY so Obsidian can restore it during layout restoration
             await this.chatUIManager.registerViewEarly();
+            if (this.shuttingDown) return;
             await this.taskBoardUIManager.registerViewEarly();
+            if (this.shuttingDown) return;
 
             // PHASE 4: Start background initialization via window.setTimeout(0)
             const bgInitTimer = window.setTimeout(() => {
-                this.startBackgroundInitialization().catch(error => {
+                if (this.shuttingDown) return;
+                this.backgroundInitialization = this.startBackgroundInitialization().catch(error => {
                     console.error('[PluginLifecycleManager] Background initialization failed:', error);
                 });
             }, 0);
@@ -185,9 +197,13 @@ export class PluginLifecycleManager {
      */
     private async startBackgroundInitialization(): Promise<void> {
         try {
+            if (this.shuttingDown) return;
             await this.config.settings.loadSettings();
+            if (this.shuttingDown) return;
             await this.serviceRegistrar.initializeDataDirectories();
+            if (this.shuttingDown) return;
             await this.serviceRegistrar.initializeBusinessServices();
+            if (this.shuttingDown) return;
             this.serviceRegistrar.preInitializeUICriticalServices();
             this.backgroundProcessor.validateSearchFunctionality();
 
@@ -200,6 +216,7 @@ export class PluginLifecycleManager {
                     // MCP connector start failed - non-fatal
                 }
             }
+            if (this.shuttingDown) return;
 
             // Initialize ChatService AFTER agents are registered (so tools are available)
             try {
@@ -207,9 +224,12 @@ export class PluginLifecycleManager {
             } catch (error) {
                 console.error('[PluginLifecycleManager] ChatService init failed:', error);
             }
+            if (this.shuttingDown) return;
 
             await this.chatUIManager.registerChatUI();
+            if (this.shuttingDown) return;
             await this.taskBoardUIManager.registerTaskBoardUI();
+            if (this.shuttingDown) return;
 
             // Initialize settings tab AFTER business services are ready
             // This prevents race condition where settings tab tries to access agents before services are initialized
@@ -220,13 +240,27 @@ export class PluginLifecycleManager {
             // 3 second delay gives Obsidian enough time to finish loading screen
             if (!Platform.isMobile) {
                 const sqliteTimer = window.setTimeout(() => {
-                    void (async () => {
+                    if (this.shuttingDown) return;
+                    this.sqliteInitialization = (async () => {
                         try {
                             const adapter = await this.config.serviceManager?.getService<HybridStorageAdapter>('hybridStorageAdapter');
+                            if (this.shuttingDown) return;
                             if (adapter) {
                                 await this.initializeEmbeddingsWhenReady(adapter);
+                            } else {
+                                // Falling through silently here is indistinguishable from
+                                // "embeddings are still starting up" — this timer is the only
+                                // thing that ever constructs EmbeddingManager, so if the
+                                // adapter is missing they never initialize and nothing says
+                                // why. That absence of a signal reads as a slow boot, which
+                                // is precisely how it gets misdiagnosed. Say it out loud.
+                                console.error(
+                                    '[PluginLifecycleManager] hybridStorageAdapter unavailable after startup delay; ' +
+                                    'embeddings will not initialize for this session'
+                                );
                             }
                         } catch (err) {
+                            if (this.shuttingDown) return;
                             console.error('[PluginLifecycleManager] Background SQLite initialization failed:', err);
                         }
                     })();
@@ -239,6 +273,9 @@ export class PluginLifecycleManager {
 
             // Register inline edit commands and context menu
             this.inlineEditCommandManager.registerCommands();
+
+            // Register read-aloud commands and context menus
+            this.readAloudCommandManager.registerCommands();
 
             // Register vault-level ingestion triggers
             this.vaultIngestionManager.register();
@@ -253,6 +290,7 @@ export class PluginLifecycleManager {
             this.backgroundProcessor.startBackgroundStartupProcessing();
 
         } catch (error) {
+            if (this.shuttingDown) return;
             console.error('[PluginLifecycleManager] Background initialization failed:', error);
         }
     }
@@ -293,6 +331,11 @@ export class PluginLifecycleManager {
         // Configuration reloading handled by individual services
     }
 
+    /** Open Settings on the Nexus tab at the requested route. */
+    openNexusSettings(route: Partial<RouterState>): boolean {
+        return this.settingsTabManager.openNexusSettings(route);
+    }
+
     /**
      * Get initialization status
      */
@@ -310,7 +353,9 @@ export class PluginLifecycleManager {
      */
     private async initializeEmbeddingsWhenReady(storageAdapter: HybridStorageAdapter): Promise<void> {
         try {
+            if (this.shuttingDown) return;
             const ready = await storageAdapter.waitForQueryReady();
+            if (this.shuttingDown) return;
             if (!ready) {
                 console.warn('[PluginLifecycleManager] Storage adapter failed to initialize; skipping embeddings');
                 return;
@@ -327,13 +372,33 @@ export class PluginLifecycleManager {
             this.embeddingManager.initialize();
             (this.config.plugin as PluginWithServices).embeddingManager = this.embeddingManager;
 
-            // Wire embedding service into ChatTraceService
-            const embeddingService = this.embeddingManager.getService();
-            if (embeddingService) {
-                const chatTraceService = await this.serviceRegistrar.getService<ChatTraceService>('chatTraceService');
-                if (chatTraceService && typeof chatTraceService.setEmbeddingService === 'function') {
-                    chatTraceService.setEmbeddingService(embeddingService);
-                }
+            // "Nexus: Rebuild cache" DROPs conversation_embeddings and clears
+            // embedding_backfill_state, and the JSONL replay does not restore
+            // them — the same hazard the notes index subscribes for. Without
+            // this a mid-session rebuild leaves chat search dead until the next
+            // plugin load. registerEvent so the ref is dropped on unload.
+            //
+            // Only the mid-session rebuild needs the signal: the startup rebuild
+            // runs before embeddings exist, and initialize()'s own background
+            // pass (conversations first) already covers that case.
+            const manager = this.embeddingManager;
+            this.config.plugin.registerEvent(
+                storageAdapter.onCacheRebuilt(() => {
+                    void manager.reindexAfterCacheRebuild();
+                })
+            );
+
+            // Wire the embedding service into ChatTraceService, and keep it
+            // wired as semantic search is turned off and on: each start builds
+            // a new service, and a stop must not leave the old one in use.
+            const chatTraceService = await this.serviceRegistrar.getService<ChatTraceService>('chatTraceService');
+            if (this.shuttingDown) return;
+            if (chatTraceService && typeof chatTraceService.setEmbeddingService === 'function') {
+                const syncTraceEmbeddings = (): void => {
+                    chatTraceService.setEmbeddingService(manager.getService());
+                };
+                syncTraceEmbeddings();
+                this.embeddingStateUnsubscribe = manager.onStateChange(syncTraceEmbeddings);
             }
         } catch (error) {
             console.error('[PluginLifecycleManager] Background embedding initialization failed:', error);
@@ -341,20 +406,68 @@ export class PluginLifecycleManager {
     }
 
     /**
+     * Apply the semantic search setting at runtime, without a restart.
+     *
+     * Called by the settings UI and for a change synced from another device.
+     * Before the embedding manager exists (the first seconds after load) this
+     * does nothing: the manager reads the setting when it is created.
+     */
+    async setEmbeddingsEnabled(enabled: boolean): Promise<void> {
+        if (this.shuttingDown || !this.embeddingManager) return;
+        await this.embeddingManager.setEnabled(enabled);
+    }
+
+    /**
      * Shutdown and cleanup
      */
-    async shutdown(): Promise<void> {
+    shutdown(): Promise<void> {
+        if (this.shutdownPromise) return this.shutdownPromise;
+        this.shuttingDown = true;
+        this.isInitialized = false;
+        this.shutdownPromise = this.performShutdown();
+        return this.shutdownPromise;
+    }
+
+    private async performShutdown(): Promise<void> {
         try {
             // Cancel any pending timers that haven't fired yet
             for (const timer of this.pendingTimers) {
                 window.clearTimeout(timer);
             }
             this.pendingTimers = [];
+            // Set the processor's stop fence synchronously, before any awaits.
+            const backgroundShutdown = this.backgroundProcessor.shutdown();
+            // An unload can spend seconds draining embeddings or saving state.
+            // Stop remote submission/poll timers now, before that first await.
+            const remoteCleanup: Promise<unknown>[] = [];
+            for (const name of ['remoteAgentJobs', 'remoteAgentRegistry']) {
+                const service = this.config.serviceManager?.getServiceIfReady<{ cleanup(): void | Promise<void> }>(name);
+                try {
+                    if (service) remoteCleanup.push(Promise.resolve(service.cleanup()));
+                } catch (error) {
+                    console.error('[PluginLifecycleManager] Remote service cleanup failed:', error);
+                }
+            }
+            const remoteShutdown = Promise.allSettled(remoteCleanup);
 
             // Clean up ServiceRegistrar's pending timers
             this.serviceRegistrar.shutdown();
 
+            // Skills resolve storage lazily rather than declaring a container
+            // dependency. Drain explicitly so teardown order cannot close the
+            // adapter before an accepted scan has observed cancellation.
+            const skills = this.config.serviceManager?.getServiceIfReady<{ cleanup(): Promise<void> }>('skillService');
+            if (skills) {
+                try {
+                    await skills.cleanup();
+                } catch (error) {
+                    console.error('[PluginLifecycleManager] Skill cleanup failed during shutdown:', error);
+                }
+            }
+
             // Shutdown embedding system first (before database closes)
+            this.embeddingStateUnsubscribe?.();
+            this.embeddingStateUnsubscribe = null;
             if (this.embeddingManager) {
                 try {
                     await this.embeddingManager.shutdown();
@@ -363,14 +476,33 @@ export class PluginLifecycleManager {
                 }
             }
 
-            // Save processed files state before cleanup
-            const stateManager = this.config.serviceManager?.getServiceIfReady<StateManager>('stateManager');
-            if (stateManager && typeof stateManager.saveState === 'function') {
-                await stateManager.saveState();
+            // Detach the notes index BEFORE the database it writes through is
+            // closed. Its metadataCache/vault subscriptions are raw `on()`
+            // registrations that survive unload, and a bulk import keeps them
+            // firing for tens of seconds — every one of those flushes lands on
+            // a closed connection as "Database not initialized".
+            const notesIndex = this.config.serviceManager?.getServiceIfReady<{ cleanup?: () => void }>('notesIndex');
+            if (notesIndex && typeof notesIndex.cleanup === 'function') {
+                try {
+                    notesIndex.cleanup();
+                } catch (error) {
+                    void error;
+                }
             }
 
-            // Close HybridStorageAdapter to properly shut down SQLite
+            // Capture storage before container teardown removes its reference.
             const storageAdapter = this.config.serviceManager?.getServiceIfReady<HybridStorageAdapter>('hybridStorageAdapter');
+
+            // Stop timers and drain service writes before closing their database.
+            // This also cleans services initialized lazily without manager.start().
+            if (this.config.serviceManager) {
+                await this.config.serviceManager.stop();
+            }
+            await Promise.allSettled([
+                remoteShutdown, backgroundShutdown, this.backgroundInitialization, this.sqliteInitialization
+            ]);
+
+            // Close HybridStorageAdapter to properly shut down SQLite
             if (storageAdapter && typeof storageAdapter.close === 'function') {
                 try {
                     await storageAdapter.close();
@@ -381,11 +513,6 @@ export class PluginLifecycleManager {
 
             // Cleanup settings tab accordions
             this.settingsTabManager.cleanup();
-
-            // Cleanup service manager (handles all service cleanup)
-            if (this.config.serviceManager) {
-                this.config.serviceManager.stop();
-            }
 
             // Stop the MCP connector
             if (this.config.connector) {

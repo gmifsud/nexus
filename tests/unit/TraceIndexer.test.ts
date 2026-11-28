@@ -242,18 +242,62 @@ describe('TraceIndexer', () => {
   // ==========================================================================
 
   describe('progress reporting', () => {
-    it('should emit initial and final progress', async () => {
-      const traces = [createTraceRow('trace-1')];
+    it('should emit initial, per-trace and final progress', async () => {
+      const traces = [createTraceRow('trace-1'), createTraceRow('trace-2')];
       mocks.mockDb.query
         .mockResolvedValueOnce(traces)    // all traces
         .mockResolvedValueOnce([]);       // no embedded IDs
 
       await indexer.start(null, () => false, noOpAsync);
 
-      // Initial + final
-      expect(mocks.onProgress).toHaveBeenCalledTimes(2);
+      // Progress advances as traces are embedded, not only at the end: a
+      // status bar stuck at 0/N for the whole pass is what this replaced.
+      expect(mocks.progressCalls).toEqual([
+        { totalTraces: 2, processedTraces: 0 },
+        { totalTraces: 2, processedTraces: 1 },
+        { totalTraces: 2, processedTraces: 2 },
+        { totalTraces: 2, processedTraces: 2 },
+      ]);
+    });
+  });
+
+  // ==========================================================================
+  // Traces that cannot be embedded
+  // ==========================================================================
+
+  describe('traces too short to embed', () => {
+    it('does not count or walk traces that embedTrace would skip', async () => {
+      // The live shape: tool-call traces whose whole content is "Used tool"
+      // (9 characters) never get an embedding row, so they used to be
+      // re-counted and re-walked on every start.
+      const traces = [
+        createTraceRow('tool-1', { content: 'Used tool' }),
+        createTraceRow('tool-2', { content: 'Used tool' }),
+        createTraceRow('empty', { content: '' }),
+        createTraceRow('real', { content: 'Decided to move the launch to Friday' }),
+      ];
+      mocks.mockDb.query
+        .mockResolvedValueOnce(traces)
+        .mockResolvedValueOnce([]);
+
+      const result = await indexer.start(null, () => false, noOpAsync);
+
+      expect(result).toEqual({ total: 1, processed: 1 });
+      expect(mocks.mockEmbeddingService.embedTrace).toHaveBeenCalledTimes(1);
+      expect(mocks.mockEmbeddingService.embedTrace.mock.calls[0][0]).toBe('real');
       expect(mocks.progressCalls[0]).toEqual({ totalTraces: 1, processedTraces: 0 });
-      expect(mocks.progressCalls[1]).toEqual({ totalTraces: 1, processedTraces: 1 });
+    });
+
+    it('reports no work when only unembeddable traces are missing', async () => {
+      mocks.mockDb.query
+        .mockResolvedValueOnce([createTraceRow('tool-1', { content: 'Used tool' })])
+        .mockResolvedValueOnce([]);
+
+      const result = await indexer.start(null, () => false, noOpAsync);
+
+      expect(result).toEqual({ total: 0, processed: 0 });
+      expect(mocks.onProgress).not.toHaveBeenCalled();
+      expect(mocks.mockDb.save).not.toHaveBeenCalled();
     });
   });
 
@@ -312,5 +356,99 @@ describe('TraceIndexer', () => {
       // isRunning was never set to true (error happened before line 108)
       expect(indexer.getIsRunning()).toBe(false);
     });
+  });
+});
+
+/**
+ * TraceIndexer save path.
+ *
+ * Written as Phase 0 characterization for
+ * docs/plans/sqlite-cache-persistence-plan.md. Unlike the other two call
+ * sites, this one was already safe, and that is why it was pinned:
+ * `IndexingQueue` let a failed final save abort the whole run and
+ * `ConversationIndexer` let one wipe its resume checkpoint, while
+ * `TraceIndexer` swallowed both and returned its counts.
+ *
+ * Phase 2 made the other two behave like this one, and these tests are what
+ * kept that refactor from quietly making this one behave like the other two
+ * instead. Every behavioural assertion below is unchanged. What Phase 2 did
+ * change here is the wording: the periodic save moved out of the per-trace
+ * try, so a failed snapshot no longer has to be reported under the id of a
+ * trace that embedded perfectly well, and it now names the byte count.
+ *
+ * What the fakes decide, and what they do not: `embedTrace` always succeeds,
+ * which matches production (`embedTrace()` catches its own failures and never
+ * rethrows), and `db.save()` is made to reject. Everything asserted on is the
+ * real TraceIndexer.start() loop.
+ */
+describe('TraceIndexer save path', () => {
+  function createSaveHarness(traceCount: number, saveInterval: number) {
+    const mocks = createMockDependencies();
+    const traces = Array.from({ length: traceCount }, (_, i) => createTraceRow(`trace-${i}`));
+    mocks.mockDb.query
+      .mockResolvedValueOnce(traces)   // all traces
+      .mockResolvedValueOnce([]);      // none already embedded
+    const indexer = createIndexer(mocks, saveInterval, 0);
+    return { mocks, indexer, traces };
+  }
+
+  let errorSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    errorSpy.mockRestore();
+  });
+
+  function loggedMessages(): string[] {
+    return errorSpy.mock.calls.map(call => String(call[0]));
+  }
+
+  it('keeps embedding traces after a periodic save fails, and finishes the run', async () => {
+    const { mocks, indexer } = createSaveHarness(6, 2);
+    mocks.mockDb.save.mockRejectedValue(new RangeError('Array buffer allocation failed'));
+
+    const result = await indexer.start(null, () => false, noOpAsync);
+
+    // Every trace was embedded despite three failed periodic saves plus the
+    // failed final one. A run that embedded everything and could not write the
+    // snapshot is a partial success, not an aborted run.
+    expect(mocks.mockEmbeddingService.embedTrace).toHaveBeenCalledTimes(6);
+    expect(result).toEqual({ total: 6, processed: 6 });
+    expect(indexer.getIsRunning()).toBe(false);
+
+    // PHASE 2 CHANGED THIS MESSAGE. It used to read "Failed to persist
+    // embeddings around trace <id>", which named persistence but still had to
+    // name a trace, because the save was inside that trace's try. It is now
+    // the same line all three call sites log, and it carries the byte count.
+    const saveFailures = loggedMessages().filter(m => m.includes('Failed to save the cache'));
+    expect(saveFailures.length).toBeGreaterThan(0);
+    expect(saveFailures.some(m => m.includes('trace-'))).toBe(false);
+    expect(saveFailures[0]).toContain('size unknown');
+  });
+
+  it('returns normally when only the final save fails', async () => {
+    // Three traces with a save interval of ten: no periodic save fires, so the
+    // only save is the final one and the failure is attributable to it.
+    const { mocks, indexer } = createSaveHarness(3, 10);
+    mocks.mockDb.save.mockRejectedValue(new RangeError('Array buffer allocation failed'));
+
+    const result = await indexer.start(null, () => false, noOpAsync);
+
+    expect(mocks.mockDb.save).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ total: 3, processed: 3 });
+    // PHASE 2 CHANGED THIS MESSAGE. The run finishing normally is the part
+    // that was pinned and it is unchanged. What changed is which handler says
+    // so: the failure used to reach the outer catch and be logged as
+    // "Trace processing failed", which is the line a genuinely broken run
+    // logs too. A failed snapshot now says it is a failed snapshot and the
+    // outer catch is left for real surprises.
+    expect(loggedMessages().some(m => m.includes('Trace processing failed'))).toBe(false);
+    const saveFailures = loggedMessages().filter(m => m.includes('Failed to save the cache'));
+    expect(saveFailures).toHaveLength(1);
+    expect(saveFailures[0]).toContain('final save');
+    expect(mocks.progressCalls.at(-1)).toEqual({ totalTraces: 3, processedTraces: 3 });
   });
 });

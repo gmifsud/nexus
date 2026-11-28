@@ -1,19 +1,50 @@
+import { ChatTurnStore, selectReasoning, projectTurn, type ReasoningDisplayState } from '../../../services/chat/ChatTurnStore';
 /**
  * MessageDisplay - Main chat message display area
  *
  * Shows conversation messages with user and assistant bubbles.
  */
 
-import { ConversationData, ConversationMessage } from '../../../types/chat/ChatTypes';
+import { ConversationData, ConversationMessage, ReasoningSegment } from '../../../types/chat/ChatTypes';
 import { MessageBubble } from './MessageBubble';
 import { BranchManager } from '../services/BranchManager';
-import { App, setIcon, ButtonComponent } from 'obsidian';
+import { App, Component, setIcon, ButtonComponent } from 'obsidian';
+
+/**
+ * How close to the bottom the reader has to be for the transcript to keep
+ * following new output. Wide enough to survive a partially rendered line or a
+ * sub-pixel scroll height, tight enough that scrolling up to read really stops
+ * the chase.
+ */
+const STICKY_BOTTOM_THRESHOLD_PX = 64;
 
 export class MessageDisplay {
   private conversation: ConversationData | null = null;
   private currentConversationId: string | null = null;
   private messageBubbles: Map<string, MessageBubble> = new Map();
   private transientEventRow: HTMLElement | null = null;
+  /**
+   * Whether the transcript follows new output. True until the reader scrolls
+   * up, and true again as soon as they come back to the bottom -- so a long
+   * answer or a growing "Thinking" block stays in view without ever yanking
+   * someone away from what they scrolled back to read.
+   */
+  private stickToBottom = true;
+  private reasoningReadHolds = new Set<string>();
+  private turnStore?: ChatTurnStore;
+  connectRuntime(store: ChatTurnStore, onAnchor: (messageId: string) => void): () => void {
+    this.turnStore = store;
+    return store.subscribe(turn => {
+      if (turn.conversationId !== this.currentConversationId) return;
+      const state = selectReasoning(turn);
+      if (this.updateMessageReasoning(turn.messageId, state.text, state.phase === 'settled' || state.phase === 'interrupted', state.segments, state)) onAnchor(turn.messageId);
+    });
+  }
+
+  private lastScrollTop: number | null = null;
+  private pendingScrollFrame: number | null = null;
+  private messageResizeObserver: ResizeObserver | null = null;
+  private observedMessage: Element | null = null;
 
   constructor(
     private container: HTMLElement,
@@ -21,9 +52,51 @@ export class MessageDisplay {
     private branchManager: BranchManager,
     private onRetryMessage?: (messageId: string) => void,
     private onEditMessage?: (messageId: string, newContent: string) => void,
-    private onMessageAlternativeChanged?: (messageId: string, alternativeIndex: number) => void
+    private onMessageAlternativeChanged?: (messageId: string, alternativeIndex: number) => void,
+    private component?: Component
   ) {
+    if (typeof ResizeObserver !== 'undefined') {
+      // Markdown, images, and disclosure layout can finish after the token's
+      // follow frame. Watch the newest bubble for those later size changes.
+      this.messageResizeObserver = new ResizeObserver(() => this.followNewOutput());
+    }
+    this.trackScrollPosition();
     this.render();
+  }
+
+  /**
+   * Watch the reader's scroll position so streaming output can follow them
+   * instead of fighting them. Bound once, in the capture phase on the stable
+   * outer container: scroll does not bubble, but it does propagate on capture,
+   * and `.messages-container` is rebuilt on every conversation switch.
+   */
+  private trackScrollPosition(): void {
+    if (!this.component) {
+      return;
+    }
+
+    this.component.registerDomEvent(
+      this.container,
+      'scroll',
+      (event: Event) => {
+        const target = event.target as HTMLElement | null;
+        // Capture also sees scrolls inside message content. Only the transcript
+        // viewport can change whether new output follows the reader.
+        if (!target || target !== this.container.querySelector('.messages-container')) {
+          return;
+        }
+        const distanceFromBottom = target.scrollHeight - target.scrollTop - target.clientHeight;
+        const nearBottom = distanceFromBottom <= STICKY_BOTTOM_THRESHOLD_PX;
+        // Growing content can fire a scroll event without moving the reader,
+        // or scroll anchoring can move the viewport downward. Only upward
+        // movement disengages follow; reaching the bottom re-engages it.
+        if (this.lastScrollTop === null || target.scrollTop < this.lastScrollTop || nearBottom) {
+          this.stickToBottom = nearBottom;
+        }
+        this.lastScrollTop = target.scrollTop;
+      },
+      true
+    );
   }
 
   /**
@@ -33,14 +106,20 @@ export class MessageDisplay {
    * Falls back to full render when switching to a different conversation.
    */
   setConversation(conversation: ConversationData): void {
+    if (this.turnStore) conversation = { ...conversation, messages: conversation.messages.map(message => {
+      const turn = this.turnStore?.get(conversation.id, message.id);
+      return turn && turn.saveState !== 'saved' && !(message.activeAlternativeIndex ?? 0) ? projectTurn(message, turn) : message;
+    }) };
     const previousConversationId = this.currentConversationId;
     this.conversation = conversation;
     this.currentConversationId = conversation.id;
 
     // Full render for conversation switches or first load
     if (previousConversationId !== conversation.id) {
+      // A freshly opened conversation always starts pinned to its newest message
+      this.stickToBottom = true;
       this.render();
-      this.scrollToBottom();
+      this.scrollToBottom(true);
       return;
     }
 
@@ -117,6 +196,7 @@ export class MessageDisplay {
     }
 
     this.ensureTransientEventRowPosition(messagesContainer as HTMLElement);
+    this.observeLatestMessage(previousElement);
   }
 
   /**
@@ -136,7 +216,10 @@ export class MessageDisplay {
     if (messagesContainer) {
       messagesContainer.appendChild(bubble);
     }
-    this.scrollToBottom();
+    this.observeLatestMessage(bubble);
+    // The reader just sent this: follow it wherever they had scrolled to
+    this.stickToBottom = true;
+    this.scrollToBottom(true);
   }
 
   /**
@@ -148,8 +231,10 @@ export class MessageDisplay {
     }
     const bubble = this.createMessageBubble(message);
     this.container.querySelector('.messages-container')?.appendChild(bubble);
+    this.observeLatestMessage(bubble);
     this.ensureTransientEventRowPosition(this.container.querySelector('.messages-container'));
-    this.scrollToBottom();
+    this.stickToBottom = true;
+    this.scrollToBottom(true);
   }
 
   /**
@@ -158,8 +243,10 @@ export class MessageDisplay {
   addAIMessage(message: ConversationMessage): void {
     const bubble = this.createMessageBubble(message);
     this.container.querySelector('.messages-container')?.appendChild(bubble);
+    this.observeLatestMessage(bubble);
     this.ensureTransientEventRowPosition(this.container.querySelector('.messages-container'));
-    this.scrollToBottom();
+    this.stickToBottom = true;
+    this.scrollToBottom(true);
   }
 
   /**
@@ -170,6 +257,44 @@ export class MessageDisplay {
     if (messageBubble) {
       messageBubble.updateContent(content);
     }
+    this.followNewOutput();
+  }
+
+  /**
+   * Live-update a message's reasoning ("Thinking") blocks during streaming.
+   *
+   * Returns true when this update opened a NEW thinking block, so the caller
+   * can seal the text run above it and start the next one below.
+   */
+  updateMessageReasoning(
+    messageId: string,
+    reasoningText: string,
+    isComplete: boolean,
+    segments?: ReasoningSegment[],
+    state?: ReasoningDisplayState
+  ): boolean {
+    const messageBubble = this.messageBubbles.get(messageId);
+    const openedNewBlock = messageBubble
+      ? messageBubble.updateReasoning(reasoningText, isComplete, segments, state)
+      : false;
+    this.followNewOutput();
+    return openedNewBlock;
+  }
+
+  /**
+   * Keep the newest output in view as it grows, unless the reader has scrolled
+   * up. Coalesced onto one animation frame so a fast token stream does not
+   * force a layout read per chunk.
+   */
+  followNewOutput(): void {
+    if (!this.stickToBottom || this.reasoningReadHolds.size > 0 || this.pendingScrollFrame !== null) {
+      return;
+    }
+
+    this.pendingScrollFrame = window.requestAnimationFrame(() => {
+      this.pendingScrollFrame = null;
+      this.scrollToBottom();
+    });
   }
 
   /**
@@ -191,12 +316,17 @@ export class MessageDisplay {
     if (messageBubble) {
       messageBubble.updateWithNewMessage(updatedMessage);
     }
+
+    // Tool accordions land here as they resolve, so the transcript follows them
+    // the same way it follows streamed text
+    this.followNewOutput();
   }
 
   /**
    * Show welcome state
    */
   showWelcome(): void {
+    this.observeLatestMessage(null);
     this.container.empty();
     this.container.addClass('message-display');
 
@@ -218,11 +348,13 @@ export class MessageDisplay {
    * Used for conversation switches and initial load.
    */
   private render(): void {
+    this.observeLatestMessage(null);
     // Cleanup all existing bubbles before clearing the DOM
     for (const bubble of this.messageBubbles.values()) {
       bubble.cleanup();
     }
     this.messageBubbles.clear();
+    this.reasoningReadHolds.clear();
 
     this.container.empty();
     this.container.addClass('message-display');
@@ -239,6 +371,7 @@ export class MessageDisplay {
     const boundaryIds = this.getCompactionBoundaryIds();
 
     // Render all messages (no branch filtering needed for message-level alternatives)
+    let latestMessage: HTMLElement | null = null;
     this.conversation.messages.forEach((message) => {
       if (message.metadata?.hidden) {
         return;
@@ -253,11 +386,16 @@ export class MessageDisplay {
 
       const messageEl = this.createMessageBubble(message);
       messagesContainer.appendChild(messageEl);
+      latestMessage = messageEl;
     });
+
+    this.observeLatestMessage(latestMessage);
 
     this.ensureTransientEventRowPosition(messagesContainer);
 
-    this.scrollToBottom();
+    // A rebuild throws the old scroll position away, so it lands at the newest
+    // message regardless of where the reader had been
+    this.scrollToBottom(true);
   }
 
   showTransientEventRow(message: string): void {
@@ -315,21 +453,21 @@ export class MessageDisplay {
    * Reused by showCompactionDivider (live) and render (persisted from metadata).
    */
   private createCompactionDividerElement(messagesRemoved: number): HTMLElement {
-    const divider = window.activeDocument.createElement('div');
+    const divider = createDiv();
     divider.className = 'compaction-divider';
     divider.setAttribute('role', 'separator');
     divider.setAttribute('aria-label', `${messagesRemoved} messages compacted`);
 
-    const rule1 = window.activeDocument.createElement('span');
+    const rule1 = createSpan();
     rule1.className = 'compaction-divider-rule';
     divider.appendChild(rule1);
 
-    const label = window.activeDocument.createElement('span');
+    const label = createSpan();
     label.className = 'compaction-divider-label';
     label.textContent = 'Compacted';
     divider.appendChild(label);
 
-    const rule2 = window.activeDocument.createElement('span');
+    const rule2 = createSpan();
     rule2.className = 'compaction-divider-rule';
     divider.appendChild(rule2);
 
@@ -406,8 +544,17 @@ export class MessageDisplay {
       this.onMessageAlternativeChanged ? (messageId: string, alternativeIndex: number) => this.handleMessageAlternativeChanged(messageId, alternativeIndex) : undefined
     );
 
+    bubble.load();
     this.messageBubbles.set(message.id, bubble);
 
+    bubble.getRuntimeSnapshot = () => {
+      const turn = this.turnStore?.get(message.conversationId, message.id);
+      return turn?.saveState === 'saved' ? undefined : turn;
+    };
+    bubble.onReasoningReadHold = hold => {
+      if (hold) this.reasoningReadHolds.add(message.id);
+      else this.reasoningReadHolds.delete(message.id);
+    };
     const bubbleEl = bubble.createElement();
 
     return bubbleEl;
@@ -495,10 +642,25 @@ export class MessageDisplay {
   /**
    * Scroll to bottom of messages
    */
-  private scrollToBottom(): void {
+  private scrollToBottom(force = false): void {
+    if (this.reasoningReadHolds.size > 0 || (!force && !this.stickToBottom)) {
+      return;
+    }
     const messagesContainer = this.container.querySelector('.messages-container');
     if (messagesContainer) {
       messagesContainer.scrollTop = messagesContainer.scrollHeight;
+      this.lastScrollTop = messagesContainer.scrollTop;
+    }
+  }
+
+  private observeLatestMessage(message: Element | null): void {
+    if (!this.messageResizeObserver || this.observedMessage === message) {
+      return;
+    }
+    this.messageResizeObserver.disconnect();
+    this.observedMessage = message;
+    if (message) {
+      this.messageResizeObserver.observe(message);
     }
   }
 
@@ -517,6 +679,8 @@ export class MessageDisplay {
     const messagesContainer = this.container.querySelector('.messages-container');
     if (messagesContainer) {
       messagesContainer.scrollTop = position;
+      this.lastScrollTop = messagesContainer.scrollTop;
+      this.stickToBottom = messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight <= STICKY_BOTTOM_THRESHOLD_PX;
     }
   }
 
@@ -524,11 +688,18 @@ export class MessageDisplay {
    * Cleanup resources
    */
   cleanup(): void {
+    if (this.pendingScrollFrame !== null) {
+      window.cancelAnimationFrame(this.pendingScrollFrame);
+      this.pendingScrollFrame = null;
+    }
     for (const bubble of this.messageBubbles.values()) {
       bubble.cleanup();
     }
     this.messageBubbles.clear();
+    this.reasoningReadHolds.clear();
     this.clearTransientEventRow();
     this.currentConversationId = null;
+    this.lastScrollTop = null;
+    this.observeLatestMessage(null);
   }
 }

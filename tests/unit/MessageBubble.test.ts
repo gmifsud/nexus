@@ -92,7 +92,27 @@ function matchesClassSelector(element: MockElement, selector: string): boolean {
   return element._classes.has(selector.slice(1));
 }
 
+function collectBySelector(element: MockElement, selector: string, found: MockElement[] = []): MockElement[] {
+  if (matchesClassSelector(element, selector)) {
+    found.push(element);
+  }
+  for (const child of element.children) {
+    collectBySelector(child, selector, found);
+  }
+  return found;
+}
+
 function findBySelector(element: MockElement, selector: string): MockElement | null {
+  if (selector.startsWith(':scope > .message-reasoning[')) {
+    const index = selector.match(/data-reasoning-index="(\d+)"/)?.[1];
+    return element.children.find(child => child.hasClass('message-reasoning') &&
+      child.getAttribute('data-reasoning-index') === index) ?? null;
+  }
+  if (selector.includes(' ')) {
+    const [first, ...rest] = selector.split(' ');
+    const ancestor = findBySelector(element, first);
+    return ancestor ? findBySelector(ancestor, rest.join(' ')) : null;
+  }
   if (matchesClassSelector(element, selector)) {
     return element;
   }
@@ -145,6 +165,7 @@ function createElement(tag = 'div'): MockElement {
   });
   element.hasClass = jest.fn((cls: string) => element._classes.has(cls));
   element.empty = jest.fn(() => {
+    element.children.forEach(child => { child.parentElement = null; });
     element.children = [];
   });
   element.createEl = jest.fn((childTag: string, opts?: { cls?: string; text?: string; attr?: Record<string, string> }) => {
@@ -301,12 +322,172 @@ describe('MessageBubble', () => {
       jest.fn()
     );
     activeBubble = bubble;
+    bubble.load(); // As MessageDisplay does; cleanup() only releases a loaded component's timers.
 
     bubble.createElement();
 
     expect(mockRenderContent).toHaveBeenCalledTimes(1);
     expect(mockRenderContent.mock.calls[0][1]).toBe('Branch response');
     expect(activeBranchToolCall.id).toBe('tc_branch_active');
+  });
+
+  it('renders one combined thinking block for interleaved reasoning and answer text', () => {
+    const message = createAssistantMessage({
+      id: 'msg_segmented',
+      content: 'Step one. Step two.',
+      toolCalls: undefined,
+      reasoning: 'FirstSecond',
+      reasoningSegments: [
+        { text: 'First', contentOffset: 0 },
+        { text: 'Second', contentOffset: 'Step one.'.length }
+      ]
+    });
+
+    const bubble = new MessageBubble(
+      message,
+      app,
+      jest.fn(),
+      jest.fn(),
+      jest.fn(),
+      jest.fn(),
+      jest.fn(),
+      jest.fn()
+    );
+    activeBubble = bubble;
+    bubble.load(); // As MessageDisplay does; cleanup() only releases a loaded component's timers.
+
+    const element = bubble.createElement() as unknown as MockElement;
+
+    expect(mockRenderContent).toHaveBeenCalledTimes(1);
+    expect(mockRenderContent.mock.calls[0][1]).toBe('Step one. Step two.');
+
+    const blocks = collectBySelector(element, '.message-reasoning');
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0].getAttribute('data-reasoning-index')).toBe('0');
+    expect(findBySelector(blocks[0], '.message-reasoning-content')?.textContent).toBe('First\n\nSecond');
+
+    const runs = collectBySelector(element, '.message-turn-text');
+    expect(runs).toHaveLength(1);
+  });
+
+  it('keeps a single leading thinking block for a message with no segments', () => {
+    const message = createAssistantMessage({
+      id: 'msg_legacy_reasoning',
+      content: 'Answer',
+      toolCalls: undefined,
+      reasoning: 'Legacy thinking'
+    });
+
+    const bubble = new MessageBubble(
+      message,
+      app,
+      jest.fn(),
+      jest.fn(),
+      jest.fn(),
+      jest.fn(),
+      jest.fn(),
+      jest.fn()
+    );
+    activeBubble = bubble;
+    bubble.load(); // As MessageDisplay does; cleanup() only releases a loaded component's timers.
+
+    const element = bubble.createElement() as unknown as MockElement;
+
+    expect(collectBySelector(element, '.message-reasoning')).toHaveLength(1);
+    expect(mockRenderContent).toHaveBeenCalledTimes(1);
+    expect(mockRenderContent.mock.calls[0][1]).toBe('Answer');
+  });
+
+  it('extends one live Thinking section after a completed reasoning boundary', () => {
+    const bubble = new MessageBubble(
+      createAssistantMessage({ id: 'msg_live_reasoning', content: '', toolCalls: undefined }),
+      app,
+      jest.fn(), jest.fn(), jest.fn(), jest.fn(), jest.fn(), jest.fn()
+    );
+    activeBubble = bubble;
+    bubble.load(); // As MessageDisplay does; cleanup() only releases a loaded component's timers.
+    const element = bubble.createElement() as MockElement;
+    const first = [{ text: 'Check the first tool.', contentOffset: 0 }];
+    const second = [...first, { text: 'Check the second tool.', contentOffset: 12 }];
+
+    expect(bubble.updateReasoning('Check the first tool.', false, first)).toBe(true);
+    expect(bubble.updateReasoning('Check the first tool.', true, first)).toBe(false);
+    expect(bubble.updateReasoning('Check the first tool.Check the second tool.', false, second)).toBe(false);
+
+    const blocks = collectBySelector(element, '.message-reasoning');
+    expect(blocks).toHaveLength(1);
+    expect(findBySelector(blocks[0], '.message-reasoning-content')?.textContent).toBe(
+      'Check the first tool.\n\nCheck the second tool.'
+    );
+  });
+
+  // These drive the real bubble's state transitions; the DOM mock only stores
+  // properties. If a response boundary or repaint collapses thinking, they fail.
+  it('starts collapsed and preserves expansion across tool rounds and completion', () => {
+    const message = createAssistantMessage({ content: '', state: 'streaming', reasoning: 'First thought' });
+    const bubble = new MessageBubble(message, app, jest.fn(), jest.fn());
+    activeBubble = bubble;
+    bubble.load(); // As MessageDisplay does; cleanup() only releases a loaded component's timers.
+    const root = bubble.createElement() as MockElement;
+    const block = () => collectBySelector(root, '.message-reasoning')[0] as unknown as HTMLDetailsElement;
+    const initial = block();
+    expect(initial.open).toBe(false);
+    initial.open = true;
+
+    bubble.updateReasoning('First thought', true);
+    expect(block().open).toBe(true);
+    bubble.updateWithNewMessage({ ...message, content: 'Checking a tool.' });
+    expect(block().open).toBe(true);
+    expect(block()).toBe(initial);
+    bubble.updateReasoning('First thought\nNext thought', false);
+    expect(block().open).toBe(true);
+    bubble.updateWithNewMessage({ ...message, content: 'Done.', state: 'complete', isLoading: false });
+    expect(block().open).toBe(true);
+  });
+
+  it('preserves expansion of a partial Thinking block when a failed turn is reconciled', () => {
+    const message = createAssistantMessage({
+      content: 'Partial answer', state: 'streaming', isLoading: false, reasoning: 'Partial thought'
+    });
+    const bubble = new MessageBubble(message, app, jest.fn(), jest.fn());
+    activeBubble = bubble;
+    bubble.load(); // As MessageDisplay does; cleanup() only releases a loaded component's timers.
+    const root = bubble.createElement() as MockElement;
+    const block = () => collectBySelector(root, '.message-reasoning')[0] as unknown as HTMLDetailsElement;
+    expect(block().open).toBe(false);
+    block().open = true;
+
+    bubble.updateWithNewMessage({ ...message, state: 'invalid', isLoading: false });
+
+    expect(block().open).toBe(true);
+  });
+
+  it('preserves a manual collapse even when a token arrives before the native toggle event', () => {
+    const message = createAssistantMessage({ content: '', state: 'streaming', reasoning: 'First thought' });
+    const bubble = new MessageBubble(message, app, jest.fn(), jest.fn());
+    activeBubble = bubble;
+    bubble.load(); // As MessageDisplay does; cleanup() only releases a loaded component's timers.
+    const root = bubble.createElement() as MockElement;
+    const block = () => collectBySelector(root, '.message-reasoning')[0] as unknown as HTMLDetailsElement;
+    block().open = false; // Browser default action happens before its queued toggle event.
+    bubble.updateReasoning('First thought grows', false);
+    expect(block().open).toBe(false);
+    bubble.updateWithNewMessage({ ...message, content: 'Working.', reasoning: 'First thought grows' });
+    expect(block().open).toBe(false);
+  });
+
+  it('preserves a manual expansion through completion and clears it for another alternative', () => {
+    const message = createAssistantMessage({ content: 'Answer', state: 'complete', reasoning: 'Thought' });
+    const bubble = new MessageBubble(message, app, jest.fn(), jest.fn());
+    activeBubble = bubble;
+    bubble.load(); // As MessageDisplay does; cleanup() only releases a loaded component's timers.
+    const root = bubble.createElement() as MockElement;
+    const block = () => collectBySelector(root, '.message-reasoning')[0] as unknown as HTMLDetailsElement;
+    block().open = true;
+    bubble.updateWithNewMessage({ ...message, content: 'Answer updated' });
+    expect(block().open).toBe(true);
+    bubble.updateWithNewMessage({ ...message, activeAlternativeIndex: 1 });
+    expect(block().open).toBe(false);
   });
 
   it('renders source links from assistant metadata', async () => {
@@ -339,6 +520,7 @@ describe('MessageBubble', () => {
       jest.fn()
     );
     activeBubble = bubble;
+    bubble.load(); // As MessageDisplay does; cleanup() only releases a loaded component's timers.
 
     const element = bubble.createElement() as MockElement;
     await Promise.resolve();
@@ -376,6 +558,7 @@ describe('MessageBubble', () => {
       jest.fn()
     );
     activeBubble = bubble;
+    bubble.load(); // As MessageDisplay does; cleanup() only releases a loaded component's timers.
 
     const root = bubble.createElement();
     expect(MessageBranchNavigator).not.toHaveBeenCalled();
@@ -451,6 +634,7 @@ describe('MessageBubble', () => {
       jest.fn()
     );
     activeBubble = bubble;
+    bubble.load(); // As MessageDisplay does; cleanup() only releases a loaded component's timers.
 
     const root = bubble.createElement();
 
@@ -467,6 +651,85 @@ describe('MessageBubble', () => {
     expect(openButton).toBeDefined();
     expect((app.vault.adapter.getResourcePath as jest.Mock).mock.calls).toEqual([
       ['images/generated.png']
+    ]);
+  });
+
+  it('renders an image generated inside a multi-command useTools batch', () => {
+    const bubble = new MessageBubble(
+      createAssistantMessage({
+        id: 'msg_image_batch',
+        content: 'Here is the cover.',
+        toolCalls: [createCompletedToolCall({
+          id: 'tool_batch_1',
+          result: {
+            success: true,
+            data: {
+              results: [
+                { agent: 'content', tool: 'read', success: true, content: 'notes' },
+                { agent: 'promptManager', tool: 'generateImage', success: true, imagePath: 'images/cover.png' }
+              ]
+            }
+          },
+          success: true
+        })]
+      }),
+      app,
+      jest.fn(),
+      jest.fn(),
+      jest.fn(),
+      jest.fn()
+    );
+    activeBubble = bubble;
+    bubble.load(); // As MessageDisplay does; cleanup() only releases a loaded component's timers.
+
+    const root = bubble.createElement() as MockElement;
+    const imageBubbles = root.children.filter(child => child.hasClass('message-image'));
+    expect(imageBubbles).toHaveLength(1);
+    expect((app.vault.adapter.getResourcePath as jest.Mock).mock.calls).toEqual([
+      ['images/cover.png']
+    ]);
+    // The image sits in the message stream above the text bubble, not inside it.
+    expect(root.children.indexOf(imageBubbles[0])).toBeLessThan(
+      root.children.findIndex(child => child.hasClass('message-container') && !child.hasClass('message-image'))
+    );
+  });
+
+  it('renders one bubble per generated image and skips failed batch entries', () => {
+    const bubble = new MessageBubble(
+      createAssistantMessage({
+        id: 'msg_image_batch_multi',
+        content: '',
+        toolCalls: [createCompletedToolCall({
+          id: 'tool_batch_2',
+          result: {
+            success: false,
+            error: '1 of 3 failed',
+            data: {
+              results: [
+                { agent: 'promptManager', tool: 'generateImage', success: true, imagePath: 'images/one.png' },
+                { agent: 'promptManager', tool: 'generateImage', success: false, error: 'moderation', imagePath: 'images/blocked.png' },
+                { agent: 'promptManager', tool: 'generateImage', success: true, imagePath: 'images/two.png' }
+              ]
+            }
+          },
+          success: true
+        })]
+      }),
+      app,
+      jest.fn(),
+      jest.fn(),
+      jest.fn(),
+      jest.fn()
+    );
+    activeBubble = bubble;
+    bubble.load(); // As MessageDisplay does; cleanup() only releases a loaded component's timers.
+
+    const root = bubble.createElement() as MockElement;
+    const imageBubbles = root.children.filter(child => child.hasClass('message-image'));
+    expect(imageBubbles).toHaveLength(2);
+    expect((app.vault.adapter.getResourcePath as jest.Mock).mock.calls).toEqual([
+      ['images/one.png'],
+      ['images/two.png']
     ]);
   });
 });

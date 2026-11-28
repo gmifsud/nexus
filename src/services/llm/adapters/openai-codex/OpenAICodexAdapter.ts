@@ -15,13 +15,16 @@
  * - Token refresh: proactive refresh when access_token nears expiry
  * - Cost: $0 (subscription-based, not per-token)
  *
- * Desktop only: uses OAuth callback server integration, but outbound requests use requestUrl.
+ * Runs on desktop and mobile. Desktop signs in through the OAuth callback server;
+ * mobile uses device-code login (OpenAICodexDeviceAuth). On mobile the stream is
+ * buffered by requestUrl, so output arrives when the request completes.
  *
  * Used by: AdapterRegistry (initializes this adapter when openai-codex is
  * enabled with OAuth state), StreamingOrchestrator (for streaming inference).
  */
 
 import { BaseAdapter } from '../BaseAdapter';
+import { acceptsSamplingParams } from '../shared/SamplingParams';
 import {
   GenerateOptions,
   StreamChunk,
@@ -33,16 +36,25 @@ import {
   ToolCall
 } from '../types';
 import { ModelRegistry } from '../ModelRegistry';
+import {
+  createProviderStreamError,
+  extractResponsesApiStreamError
+} from '../../streaming/streamErrorFrames';
 import { BRAND_NAME } from '../../../../constants/branding';
+import { mapOpenAIThinkingEffort } from '../../utils/ThinkingEffortMapper';
+import {
+  CODEX_OAUTH_CLIENT_ID,
+  CODEX_OAUTH_TOKEN_ENDPOINT
+} from '../../../oauth/providers/OpenAICodexOAuthProvider';
 
 /** Codex API endpoint (requires ChatGPT subscription) */
 const CODEX_API_ENDPOINT = 'https://chatgpt.com/backend-api/codex/responses';
 
 /** OpenAI OAuth token endpoint for refresh */
-const OAUTH_TOKEN_ENDPOINT = 'https://auth.openai.com/oauth/token';
+const OAUTH_TOKEN_ENDPOINT = CODEX_OAUTH_TOKEN_ENDPOINT;
 
 /** OAuth client ID (same as used during PKCE flow) */
-const OAUTH_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
+const OAUTH_CLIENT_ID = CODEX_OAUTH_CLIENT_ID;
 
 /** Proactive refresh threshold: refresh if token expires within 5 minutes */
 const TOKEN_REFRESH_THRESHOLD_MS = 5 * 60 * 1000;
@@ -103,6 +115,7 @@ export interface CodexOAuthTokens {
  * new tokens survive across plugin restarts.
  */
 export type TokenPersistCallback = (tokens: CodexOAuthTokens) => void;
+export type TokenRejectedCallback = (refreshToken: string) => void;
 
 export class OpenAICodexAdapter extends BaseAdapter {
   readonly name = 'openai-codex';
@@ -110,17 +123,20 @@ export class OpenAICodexAdapter extends BaseAdapter {
 
   private tokens: CodexOAuthTokens;
   private onTokenRefresh?: TokenPersistCallback;
+  private onTokenRejected?: TokenRejectedCallback;
   private refreshInProgress: Promise<void> | null = null;
 
   /**
    * @param tokens - Current OAuth token state (access token, refresh token, expiry, account ID)
    * @param onTokenRefresh - Optional callback invoked after successful token refresh to persist new tokens
+   * @param onTokenRejected - Optional callback invoked when the server rejects the refresh token
    */
-  constructor(tokens: CodexOAuthTokens, onTokenRefresh?: TokenPersistCallback) {
+  constructor(tokens: CodexOAuthTokens, onTokenRefresh?: TokenPersistCallback, onTokenRejected?: TokenRejectedCallback) {
     // Pass accessToken as apiKey for BaseAdapter compatibility; baseUrl is the Codex endpoint
-    super(tokens.accessToken, 'gpt-5.5', CODEX_API_ENDPOINT, false);
+    super(tokens.accessToken, 'gpt-5.6-sol', CODEX_API_ENDPOINT, false);
     this.tokens = { ...tokens };
     this.onTokenRefresh = onTokenRefresh;
+    this.onTokenRejected = onTokenRejected;
     this.initializeCache();
   }
 
@@ -176,6 +192,16 @@ export class OpenAICodexAdapter extends BaseAdapter {
     });
 
     if (!response.ok) {
+      const error = response.json?.error;
+      const errorCode = typeof error === 'string'
+        ? error
+        : typeof error === 'object' && error !== null && 'code' in error
+          ? error.code
+          : undefined;
+      if ((response.status === 400 || response.status === 401)
+        && (errorCode === 'invalid_refresh_token' || errorCode === 'invalid_grant')) {
+        this.onTokenRejected?.(this.tokens.refreshToken);
+      }
       throw new LLMProviderError(
         `Token refresh failed (HTTP ${response.status}): ${response.text.slice(0, 200)}`,
         this.name,
@@ -319,11 +345,16 @@ export class OpenAICodexAdapter extends BaseAdapter {
       // (including tool continuation calls which pass conversationHistory)
       requestBody.instructions = options?.systemPrompt || '';
 
-      if (options?.temperature !== undefined) {
+      if (acceptsSamplingParams(ModelRegistry.getProviderModels('openai-codex'), model) && options?.temperature !== undefined) {
         requestBody.temperature = options.temperature;
       }
       if (options?.maxTokens !== undefined) {
         requestBody.max_output_tokens = options.maxTokens;
+      }
+      if (options?.enableThinking) {
+        requestBody.reasoning = {
+          effort: mapOpenAIThinkingEffort(options.thinkingEffort || 'medium', model)
+        };
       }
 
       // Convert tools from Chat Completions format to Responses API flat format
@@ -425,6 +456,8 @@ export class OpenAICodexAdapter extends BaseAdapter {
     const toolCallsMap = new Map<number, ToolCall>();
     let currentResponseId: string | null = null;
     let isCompleted = false;
+    // Fatal error frame over HTTP 200; thrown after the queue drains.
+    let streamError: string | undefined = undefined;
     const textSeenByOutputIndex = new Set<number>();
     const finalizedTextItemIds = new Set<string>();
 
@@ -439,6 +472,14 @@ export class OpenAICodexAdapter extends BaseAdapter {
       try {
         event = JSON.parse(sseEvent.data) as CodexResponsesEvent;
       } catch {
+        return;
+      }
+
+      // Responses API failures arrive as data frames on an HTTP 200 stream.
+      const errorMessage = extractResponsesApiStreamError(event, 'Codex streaming error');
+      if (errorMessage) {
+        streamError = errorMessage;
+        isCompleted = true;
         return;
       }
 
@@ -571,12 +612,17 @@ export class OpenAICodexAdapter extends BaseAdapter {
         yield evt;
       }
 
-      if (!isCompleted) {
+      // Never claim success when the stream carried a fatal error frame.
+      if (!isCompleted && !streamError) {
         yield { content: '', complete: true };
       }
     } catch (error) {
       console.error('[OpenAICodexAdapter] Error processing Codex stream:', error);
       throw error;
+    }
+
+    if (streamError) {
+      throw createProviderStreamError(streamError, this.name);
     }
   }
 

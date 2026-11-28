@@ -9,6 +9,7 @@ import { CommonParameters, CommonResult } from '../../types';
 import type { TaskStatus, TaskPriority, LinkType } from '../../database/repositories/interfaces/ITaskRepository';
 import type { TaskMetadata } from '../../database/repositories/interfaces/ITaskRepository';
 import type { ProjectMetadata } from '../../database/repositories/interfaces/IProjectRepository';
+import type { MetadataUpdateMode } from '../../database/repositories/metadataUpdate';
 
 // ────────────────────────────────────────────────────────────────
 // Re-exported Entity Types (canonical source: repository interfaces)
@@ -16,6 +17,7 @@ import type { ProjectMetadata } from '../../database/repositories/interfaces/IPr
 
 export type { ProjectMetadata } from '../../database/repositories/interfaces/IProjectRepository';
 export type { TaskMetadata } from '../../database/repositories/interfaces/ITaskRepository';
+export type { MetadataUpdateMode } from '../../database/repositories/metadataUpdate';
 
 // Re-export enum-like unions from repository interfaces as canonical source
 export type { TaskStatus, TaskPriority, LinkType } from '../../database/repositories/interfaces/ITaskRepository';
@@ -72,6 +74,7 @@ export interface TaskNoteLink {
  * the storage interface. Mirrors the UI's TaskBoardDataController enrichment pattern.
  */
 export interface TaskWithNoteLinks extends TaskMetadata {
+  taskRef: string;
   noteLinks: TaskNoteLink[];
 }
 
@@ -100,6 +103,8 @@ export interface UpdateProjectData {
   description?: string;
   status?: ProjectStatus;
   metadata?: Record<string, unknown>;
+  metadataMode?: MetadataUpdateMode;
+  removeMetadataKeys?: string[];
 }
 
 export interface CreateTaskData {
@@ -124,6 +129,8 @@ export interface UpdateTaskData {
   assignee?: string;
   tags?: string[];
   metadata?: Record<string, unknown>;
+  metadataMode?: MetadataUpdateMode;
+  removeMetadataKeys?: string[];
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -198,6 +205,8 @@ export interface UpdateProjectParameters extends CommonParameters {
   description?: string;
   status?: ProjectStatus;
   metadata?: Record<string, unknown>;
+  metadataMode?: MetadataUpdateMode;
+  removeMetadataKeys?: string[];
 }
 
 export interface ArchiveProjectParameters extends CommonParameters {
@@ -245,6 +254,8 @@ export interface UpdateTaskParameters extends CommonParameters {
   addNoteLinks?: Array<{ notePath: string; linkType?: LinkType }>;
   removeNoteLinks?: string[];
   metadata?: Record<string, unknown>;
+  metadataMode?: MetadataUpdateMode;
+  removeMetadataKeys?: string[];
 }
 
 export interface MoveTaskParameters extends CommonParameters {
@@ -298,6 +309,7 @@ export type ArchiveProjectResult = CommonResult
 
 export interface CreateTaskResult extends CommonResult {
   taskId?: string;
+  taskRef?: string;
 }
 
 export interface ListTasksResult extends CommonResult {

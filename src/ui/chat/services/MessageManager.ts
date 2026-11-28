@@ -21,6 +21,12 @@ import { getWebLLMLifecycleManager } from '../../../services/llm/adapters/webllm
 import type { MessageQueueService } from '../../../services/chat/MessageQueueService';
 import type { QueuedMessage } from '../../../types/branch/BranchTypes';
 import { getErrorMessage } from '../../../utils/errorUtils';
+import { ContextBudgetService } from '../../../services/chat/ContextBudgetService';
+import type { StreamResult } from './MessageStreamHandler';
+
+function contextUsage(result: StreamResult): StreamResult['usage'] {
+  return ContextBudgetService.normalizeUsage(result.metadata?.latestResponseUsage) ?? result.usage;
+}
 
 interface StreamToolCallLike {
   id: string;
@@ -50,12 +56,21 @@ export interface MessageManagerEvents {
   onLoadingStateChanged: (isLoading: boolean) => void;
   onError: (message: string) => void;
   onToolCallsDetected: (messageId: string, toolCalls: StreamToolCallLike[]) => void;
+  onToolLimitReached?: (completedToolCalls: number, abortSignal?: AbortSignal) => Promise<boolean>;
+  onReasoningUpdate?: (
+    messageId: string,
+    reasoningText: string,
+    isComplete: boolean,
+    segments?: import('../../../types/chat/ChatTypes').ReasoningSegment[]
+  ) => void;
   onToolExecutionStarted: (messageId: string, toolCall: { id: string; name: string; parameters?: Record<string, unknown> }) => void;
   onToolExecutionCompleted: (messageId: string, toolId: string, result: unknown, success: boolean, error?: string) => void;
   onMessageIdUpdated: (oldId: string, newId: string, updatedMessage: ConversationMessage) => void;
   onGenerationAborted: (messageId: string, partialContent: string) => void;
   // Token usage for context tracking (optional - for local models)
   onUsageAvailable?: (usage: { promptTokens: number; completionTokens: number; totalTokens: number }) => void;
+  onCostUpdate?: () => void;
+  onProviderRetrying?: (messageId: string, notice: import('../../../services/llm/adapters/types').OverloadRetryNotice | null) => void;
 }
 
 export class MessageManager {
@@ -81,7 +96,12 @@ export class MessageManager {
     // Initialize extracted services with appropriate event mappings
     this.streamHandler = new MessageStreamHandler(chatService, {
       onStreamingUpdate: events.onStreamingUpdate,
-      onToolCallsDetected: events.onToolCallsDetected
+      onConversationUpdated: events.onConversationUpdated,
+      onToolCallsDetected: events.onToolCallsDetected,
+      onToolLimitReached: events.onToolLimitReached,
+      onReasoningUpdate: events.onReasoningUpdate,
+      onCostUpdate: events.onCostUpdate,
+      onProviderRetrying: events.onProviderRetrying
     });
 
     this.abortHandler = new AbortHandler(chatService, {
@@ -149,10 +169,12 @@ export class MessageManager {
       systemPrompt?: string;
       workspaceId?: string;
       sessionId?: string;
+      operationOrigin?: import('../../../types/tools/ToolOperationTypes').ToolExecutionOrigin;
+      operationScopeId?: string;
       enableThinking?: boolean;
-      thinkingEffort?: 'low' | 'medium' | 'high';
+      thinkingEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
       temperature?: number;
-      imageProvider?: 'google' | 'openrouter';
+      imageProvider?: 'google' | 'openrouter' | 'openai';
       imageModel?: string;
       transcriptionProvider?: string;
       transcriptionModel?: string;
@@ -163,6 +185,7 @@ export class MessageManager {
       let aiMessageId: string | null = null;
 
       try {
+        this.chatService.turnStore?.assertConversationSaved(conversation.id);
         this.setLoading(true);
 
         // Record activity for Nexus lifecycle manager (resets idle timer)
@@ -195,8 +218,9 @@ export class MessageManager {
         );
 
         // Report usage for context tracking (e.g., for local models with limited context)
-        if (streamResult.usage && this.events.onUsageAvailable) {
-          this.events.onUsageAvailable(streamResult.usage);
+        const usage = contextUsage(streamResult);
+        if (usage && this.events.onUsageAvailable) {
+          this.events.onUsageAvailable(usage);
         }
 
         // Reload conversation from storage to sync
@@ -214,6 +238,13 @@ export class MessageManager {
         );
 
         if (!wasAborted) {
+          // Clear the assistant placeholder's loading spinner; a non-abort
+          // error before the first token otherwise leaves it stuck (#271).
+          try {
+            await this.abortHandler.finalizeErroredPlaceholder(conversation, aiMessageId);
+          } catch (cleanupError) {
+            console.error('[MessageManager] Failed to save errored message state:', cleanupError);
+          }
           this.events.onError(this.getUserVisibleErrorMessage(error, 'Failed to send message'));
         }
       } finally {
@@ -237,9 +268,9 @@ export class MessageManager {
       workspaceId?: string;
       sessionId?: string;
       enableThinking?: boolean;
-      thinkingEffort?: 'low' | 'medium' | 'high';
+      thinkingEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
       temperature?: number;
-      imageProvider?: 'google' | 'openrouter';
+      imageProvider?: 'google' | 'openrouter' | 'openai';
       imageModel?: string;
       transcriptionProvider?: string;
       transcriptionModel?: string;
@@ -281,7 +312,7 @@ export class MessageManager {
       workspaceId?: string;
       sessionId?: string;
       temperature?: number;
-      imageProvider?: 'google' | 'openrouter';
+      imageProvider?: 'google' | 'openrouter' | 'openai';
       imageModel?: string;
       transcriptionProvider?: string;
       transcriptionModel?: string;
@@ -319,7 +350,7 @@ export class MessageManager {
       workspaceId?: string;
       sessionId?: string;
       temperature?: number;
-      imageProvider?: 'google' | 'openrouter';
+      imageProvider?: 'google' | 'openrouter' | 'openai';
       imageModel?: string;
       transcriptionProvider?: string;
       transcriptionModel?: string;
@@ -348,8 +379,9 @@ export class MessageManager {
       );
 
       // Report usage for context tracking
-      if (streamResult.usage && this.events.onUsageAvailable) {
-        this.events.onUsageAvailable(streamResult.usage);
+      const usage = contextUsage(streamResult);
+      if (usage && this.events.onUsageAvailable) {
+        this.events.onUsageAvailable(usage);
       }
 
       // Reload conversation from storage
@@ -360,13 +392,21 @@ export class MessageManager {
 
     } catch (error) {
       // Handle abort scenario
+      const erroredMessageId = this.currentStreamingMessageId;
       const wasAborted = await this.abortHandler.handleIfAbortError(
         error,
         conversation,
-        this.currentStreamingMessageId
+        erroredMessageId
       );
 
       if (!wasAborted) {
+        // Clear the assistant placeholder's loading spinner; a non-abort
+        // error before the first token otherwise leaves it stuck (#271).
+        try {
+          await this.abortHandler.finalizeErroredPlaceholder(conversation, erroredMessageId);
+        } catch (cleanupError) {
+          console.error('[MessageManager] Failed to save errored message state:', cleanupError);
+        }
         this.events.onError(this.getUserVisibleErrorMessage(error, 'Failed to generate AI response'));
       }
     } finally {
@@ -390,7 +430,7 @@ export class MessageManager {
       workspaceId?: string;
       sessionId?: string;
       temperature?: number;
-      imageProvider?: 'google' | 'openrouter';
+      imageProvider?: 'google' | 'openrouter' | 'openai';
       imageModel?: string;
       transcriptionProvider?: string;
       transcriptionModel?: string;

@@ -1,3 +1,5 @@
+import { ReasoningDisclosure } from './ReasoningDisclosure';
+import { selectReasoning, type ChatTurnSnapshot, type ReasoningDisplayState } from '../../../services/chat/ChatTurnStore';
 /**
  * MessageBubble - Individual message bubble component
  * Location: /src/ui/chat/components/MessageBubble.ts
@@ -10,7 +12,7 @@
  * MessageEditController, and helper renderers for specific concerns.
  */
 
-import { ConversationMessage } from '../../../types/chat/ChatTypes';
+import { ConversationMessage, ReasoningSegment } from '../../../types/chat/ChatTypes';
 import { setIcon, Component, App } from 'obsidian';
 
 // Extracted classes
@@ -20,17 +22,21 @@ import { MessageEditController } from '../controllers/MessageEditController';
 import { MessageBubbleBranchNavigatorBinder } from './helpers/MessageBubbleBranchNavigatorBinder';
 import { MessageBubbleImageRenderer } from './helpers/MessageBubbleImageRenderer';
 import { MessageBubbleStateResolver } from './helpers/MessageBubbleStateResolver';
-import { ThinkingLoader } from './ThinkingLoader';
+import { ReasoningSegmentSplitter } from './helpers/ReasoningSegmentSplitter';
 
 export class MessageBubble extends Component {
   private element: HTMLElement | null = null;
   private loadingInterval: number | null = null;
   private copyFeedbackTimeout: number | null = null;
-  private thinkingLoader: ThinkingLoader | null = null;
   private branchNavigatorBinder: MessageBubbleBranchNavigatorBinder;
   private imageRenderer: MessageBubbleImageRenderer;
   private textBubbleElement: HTMLElement | null = null;
   private imageBubbleElement: HTMLElement | null = null;
+  private disclosure: ReasoningDisclosure | null = null;
+  private reasoningView?: ReasoningDisplayState;
+  getRuntimeSnapshot?: () => ChatTurnSnapshot | undefined;
+  onReasoningReadHold: (hold: boolean) => void = () => undefined;
+
 
   constructor(
     private message: ConversationMessage,
@@ -66,7 +72,7 @@ export class MessageBubble extends Component {
     const activeContent = state.activeContent;
 
     if (this.message.role === 'assistant') {
-      const wrapper = window.activeDocument.createElement('div');
+      const wrapper = createDiv();
       wrapper.addClass('message-group');
       wrapper.setAttribute('data-message-id', this.message.id);
 
@@ -82,12 +88,9 @@ export class MessageBubble extends Component {
         }
       }
 
-      const contentElement = this.textBubbleElement.querySelector('.message-content');
-      if (this.isHTMLElement(contentElement) && this.message.isLoading && !activeContent.trim()) {
-        this.appendLoadingIndicator(contentElement);
-      }
-
       this.element = wrapper;
+
+
       return wrapper;
     }
 
@@ -97,24 +100,18 @@ export class MessageBubble extends Component {
   }
 
   private createStandardMessageContainer(messageContent: string): HTMLElement {
-    const messageContainer = window.activeDocument.createElement('div');
+    const messageContainer = createDiv();
     messageContainer.addClass('message-container');
     messageContainer.addClass(this.message.role === 'tool' ? 'message-assistant' : `message-${this.message.role}`);
     messageContainer.setAttribute('data-message-id', this.message.id);
 
     const bubble = messageContainer.createDiv('message-bubble');
 
-    // Loading state for empty assistant streaming — rendered inside the bubble
-    // ahead of content so the ThinkingLoader appears in place of the eventual
-    // text. No header / role-icon in the glass redesign.
-    if (this.message.role === 'assistant' && this.message.isLoading && !this.message.content.trim()) {
-      const loadingShell = bubble.createDiv('ai-loading-header');
-      this.startThinkingLoader(loadingShell);
-    }
-
-    // Message content
+    // Message body. `.message-content` holds the turn in the order the model
+    // produced it: one "Thinking" block for the assistant turn.
+    // The "working" ticker for empty assistant streaming is attached by
     const content = bubble.createDiv('message-content');
-    this.renderContent(content, messageContent).catch(error => {
+    this.renderBody(content, messageContent).catch(error => {
       console.error('[MessageBubble] Error rendering initial content:', error);
     });
 
@@ -188,17 +185,59 @@ export class MessageBubble extends Component {
   }
 
   /**
-   * Render message content using enhanced markdown renderer
+   * Render the whole message body into `.message-content`: the turn's thinking
+   * block and text runs, then the source
+   * footer. Rebuilds from scratch, so callers empty the container first.
    */
-  private async renderContent(container: HTMLElement, content: string): Promise<void> {
-    // Skip rendering if loading with empty content
-    if (this.message.isLoading && this.message.role === 'assistant' && !content.trim()) {
+  private async renderBody(container: HTMLElement, content: string): Promise<void> {
+    const state = MessageBubbleStateResolver.resolve(this.message);
+
+    // Nothing to lay out yet: an assistant placeholder with neither text nor
+    // thinking is the working ticker's job, not this one's.
+    const hasReasoning = !!state.activeReasoning?.trim();
+    if (this.message.isLoading && this.message.role === 'assistant' && !content.trim() && !hasReasoning) {
+      this.syncReasoningBlock(container, 0, '', false);
       return;
     }
 
+    const parts = ReasoningSegmentSplitter.split(
+      content,
+      state.activeReasoningSegments,
+      state.activeReasoning
+    );
+    const stillThinking = this.message.state === 'streaming' || !!this.message.isLoading;
     const referenceMetadata = ReferenceBadgeRenderer.getReferenceMetadata(this.message.metadata);
-    await MessageContentRenderer.renderContent(container, content, this.app, this, referenceMetadata);
+
+    // Build the whole structure synchronously so the DOM order is settled before
+    // any markdown render resolves — the streaming parser looks for the trailing
+    // run the moment the next token lands.
+    const pending: Array<Promise<void>> = [];
+
+    for (let index = 0; index < parts.length; index++) {
+      const part = parts[index];
+
+      if (part.reasoning && part.reasoningIndex !== undefined) {
+        // A response boundary is not a turn boundary: tools may lead to more
+        // thinking. Keep one stable disclosure through the whole active turn.
+        this.syncReasoningBlock(
+          container,
+          part.reasoningIndex,
+          part.reasoning.text,
+          stillThinking
+        );
+      }
+
+      // Always create the run, even when empty: it is what the streaming parser
+      // binds to for the next stretch of text.
+      const run = container.createDiv('message-turn-text');
+      pending.push(
+        MessageContentRenderer.renderContent(run, part.text, this.app, this, referenceMetadata)
+      );
+    }
+
     this.renderSourceFooter(container);
+
+    await Promise.all(pending);
   }
 
   private renderSourceFooter(container: HTMLElement): void {
@@ -324,18 +363,36 @@ export class MessageBubble extends Component {
       this.loadingInterval = null;
     }
 
-    if (this.element) {
-      const loadingElement = this.element.querySelector('.ai-loading-header');
-      if (loadingElement) {
-        loadingElement.remove();
-      }
-    }
+  }
 
-    if (this.thinkingLoader) {
-      this.thinkingLoader.stop();
-      this.thinkingLoader.unload();
-      this.thinkingLoader = null;
-    }
+  private syncReasoningBlock(container: HTMLElement, _segmentIndex: number, text: string, _open: boolean): HTMLDetailsElement | null {
+    const runtime = (this.message.activeAlternativeIndex ?? 0) === 0 ? this.getRuntimeSnapshot?.() : undefined;
+    const state = runtime ? selectReasoning(runtime) : ((this.message.state === 'streaming' || this.message.isLoading) ? this.reasoningView : undefined) ?? {
+      phase: this.message.isLoading ? 'waiting' as const : 'settled' as const,
+      text, segments: this.message.reasoningSegments ?? [],
+    };
+    if (runtime) text = ReasoningSegmentSplitter.combine(state.segments, state.text);
+    if (!text.trim() && state.phase !== 'waiting' && state.phase !== 'thinking') return null;
+    if (!this.disclosure) this.disclosure = this.addChild(new ReasoningDisclosure(container, hold => this.onReasoningReadHold(hold)));
+    else this.disclosure.attach(container);
+    this.disclosure.update({ ...state, text });
+    return this.disclosure.element;
+  }
+
+  updateReasoning(reasoningText: string, isComplete: boolean, segments?: ReasoningSegment[], displayState?: ReasoningDisplayState): boolean {
+    if (!this.element) return false;
+    const container = this.element.querySelector('.message-bubble .message-content');
+    if (!this.isHTMLElement(container)) return false;
+    const firstAnchor = !this.message.reasoning?.trim() && !!reasoningText.trim();
+    this.message = { ...this.message, reasoning: reasoningText, reasoningSegments: segments };
+    this.reasoningView = displayState ?? { phase: isComplete ? 'settled' : 'thinking', text: reasoningText, segments: segments ?? [] };
+    const text = ReasoningSegmentSplitter.combine(segments, reasoningText);
+    const block = this.syncReasoningBlock(container, 0, text, false);
+    // A waiting disclosure may predate answer text. Its first real reasoning
+    // anchor belongs after that text; later rounds retain the same position.
+    if (firstAnchor && block && (segments?.[0]?.contentOffset ?? 0) > 0) container.appendChild(block);
+    if (!block && this.disclosure) this.disclosure.update(this.reasoningView);
+    return firstAnchor && block !== null;
   }
 
   /**
@@ -349,11 +406,15 @@ export class MessageBubble extends Component {
 
     this.stopLoadingAnimation();
 
+    this.disclosure?.prepareDetach();
     contentElement.empty();
+    // The message the bubble holds carries the turn's reasoning segments (kept
+    // current by updateReasoning), so the rebuild reproduces the interleaving.
+    this.message = { ...this.message, content };
 
-    this.renderContent(contentElement as HTMLElement, content).catch(error => {
+    this.renderBody(contentElement as HTMLElement, content).catch(error => {
       console.error('[MessageBubble] Error rendering content:', error);
-      const fallbackDiv = window.activeDocument.createElement('div');
+      const fallbackDiv = createDiv();
       fallbackDiv.textContent = content;
       contentElement.appendChild(fallbackDiv);
     });
@@ -364,8 +425,19 @@ export class MessageBubble extends Component {
    */
   updateWithNewMessage(newMessage: ConversationMessage): void {
     const nextState = MessageBubbleStateResolver.resolve(newMessage);
+    // A retry/alternative is a different disclosure, even when the outer bubble
+    // is reused. Don't apply the previous answer's manual choice to it.
+    if ((newMessage.activeAlternativeIndex ?? 0) !== (this.message.activeAlternativeIndex ?? 0) ||
+        (newMessage.isLoading && !this.message.isLoading)) {
+      if (this.disclosure) this.removeChild(this.disclosure);
+      this.disclosure = null;
+      this.reasoningView = undefined;
+    }
 
-    this.stopLoadingAnimation();
+    if (this.loadingInterval) {
+      window.clearInterval(this.loadingInterval);
+      this.loadingInterval = null;
+    }
     this.message = newMessage;
 
     this.imageRenderer.clear();
@@ -384,23 +456,26 @@ export class MessageBubble extends Component {
       return;
     }
 
+    this.disclosure?.prepareDetach();
     contentElement.empty();
 
+    // Thinking blocks live inside .message-content, so the rebuild below
+    // reproduces them from the new message's segments in one pass.
     const activeContent = nextState.activeContent;
-    this.renderContent(contentElement, activeContent).catch(error => {
+    this.renderBody(contentElement, activeContent).catch(error => {
       console.error('[MessageBubble] Error re-rendering content:', error);
     });
 
     if (this.message.role === 'assistant' && this.isHTMLElement(this.element)) {
       this.imageRenderer.renderLoadedToolResults(nextState.activeToolCalls, this.element);
-      if (this.textBubbleElement && this.textBubbleElement.parentElement === this.element) {
+      if (this.textBubbleElement && this.textBubbleElement.parentElement === this.element && this.element.lastElementChild !== this.textBubbleElement) {
+        this.disclosure?.prepareDetach();
         this.element.appendChild(this.textBubbleElement);
+        this.disclosure?.restorePosition();
       }
     }
 
-    if (newMessage.isLoading && newMessage.role === 'assistant') {
-      this.appendLoadingIndicator(contentElement);
-    }
+
   }
 
   /**
@@ -425,26 +500,6 @@ export class MessageBubble extends Component {
     } else {
       this.element = nextElement;
     }
-  }
-
-  /**
-   * Render the inline loading indicator used after the initial bubble is on screen.
-   */
-  private appendLoadingIndicator(contentElement: HTMLElement): void {
-    const loadingDiv = contentElement.createDiv('ai-loading-continuation');
-    this.startThinkingLoader(loadingDiv);
-  }
-
-  private startThinkingLoader(container: HTMLElement): void {
-    if (this.thinkingLoader) {
-      this.thinkingLoader.stop();
-      this.thinkingLoader.unload();
-    }
-
-    const loader = new ThinkingLoader();
-    this.thinkingLoader = loader;
-    this.addChild(loader);
-    loader.start(container);
   }
 
   private isHTMLElement(value: Element | null | undefined): value is HTMLElement {
@@ -506,6 +561,7 @@ export class MessageBubble extends Component {
     this.imageBubbleElement = null;
 
     // Call Component.unload() to release registerDomEvent and registerInterval handlers.
+    this.disclosure = null;
     // Guard against double-unload since unload() is not idempotent.
     if (!this.isUnloaded) {
       this.isUnloaded = true;

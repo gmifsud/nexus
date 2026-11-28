@@ -4,6 +4,7 @@ import { ModelSelectionUtility } from '../../src/ui/chat/utils/ModelSelectionUti
 import type { WorkspaceContext } from '../../src/database/types/workspace/WorkspaceTypes';
 import type { ModelOption, PromptOption } from '../../src/ui/chat/types/SelectionTypes';
 import type { ModelAgentDefaultState } from '../../src/ui/chat/services/ModelAgentDefaultsResolver';
+import type { LLMProviderSettings } from '../../src/types/llm/ProviderTypes';
 
 type SelectedModel = {
   providerId: string;
@@ -126,6 +127,33 @@ describe('ModelAgentManager', () => {
     expect(shouldCompact).toBe(true);
   });
 
+  it('tracks the selected model window when changing models within one provider', () => {
+    const manager = new ModelAgentManager({}, createEvents());
+    manager.handleModelChange(createModel('openai-codex', 'gpt-6.1-sol', 1_050_000));
+    expect(manager.getContextTokenTracker()?.getStatus().maxTokens).toBe(1_050_000);
+
+    manager.handleModelChange(createModel('openai-codex', 'small-model', 128_000));
+    expect(manager.getContextTokenTracker()?.getStatus().maxTokens).toBe(128_000);
+  });
+
+  it('does not let an older model lookup overwrite a newer selection', async () => {
+    const manager = new ModelAgentManager({}, createEvents());
+    const access = asManager(manager);
+    let finishOlder!: (model: ModelOption) => void;
+    const older = new Promise<ModelOption>(resolve => { finishOlder = resolve; });
+    access.defaultsResolver.resolveModelOption = jest.fn((providerId: string, modelId: string) =>
+      modelId === 'older' ? older : Promise.resolve(createModel(providerId, modelId, 128_000))
+    );
+
+    const pendingOlder = manager.setSelectedModelById('openai-codex', 'older');
+    await manager.setSelectedModelById('openai-codex', 'newer');
+    finishOlder(createModel('openai-codex', 'older', 1_050_000));
+    await pendingOlder;
+
+    expect(manager.getSelectedModel()?.modelId).toBe('newer');
+    expect(manager.getContextTokenTracker()?.getStatus().maxTokens).toBe(128_000);
+  });
+
   it('uses the configured current conversation id when resolving the session id', async () => {
     const conversationService = {
       getConversation: jest.fn().mockImplementation(async (conversationId: string) => ({
@@ -173,10 +201,19 @@ describe('ModelAgentManager', () => {
             sessionId: 'session_abc',
             contextNotes: ['Note A.md'],
             thinking: { enabled: true, effort: 'high' },
+            webSearch: true,
             temperature: 0.8,
             agentProvider: 'anthropic',
             agentModel: 'claude-sonnet',
-            agentThinking: { enabled: true, effort: 'low' }
+            agentThinking: { enabled: true, effort: 'low' },
+            speechProvider: 'openai',
+            speechModel: 'gpt-4o-mini-tts',
+            speechVoice: 'alloy',
+            realtimeVoiceProvider: 'openai',
+            realtimeVoiceModel: 'gpt-realtime-2',
+            realtimeVoiceVoice: 'marin',
+            transcriptionProvider: 'openai',
+            transcriptionModel: 'whisper-1'
           }
         }
       })
@@ -206,10 +243,19 @@ describe('ModelAgentManager', () => {
     expect(manager.getWorkspaceContext()).toEqual(workspaceData.context);
     expect(manager.getContextNotes()).toEqual(['Note A.md']);
     expect(manager.getThinkingSettings()).toEqual({ enabled: true, effort: 'high' });
+    expect(manager.getWebSearch()).toBe(true);
     expect(manager.getTemperature()).toBe(0.8);
     expect(manager.getAgentProvider()).toBe('anthropic');
     expect(manager.getAgentModel()).toBe('claude-sonnet');
     expect(manager.getAgentThinkingSettings()).toEqual({ enabled: true, effort: 'low' });
+    expect(manager.getSpeechProvider()).toBe('openai');
+    expect(manager.getSpeechModel()).toBe('gpt-4o-mini-tts');
+    expect(manager.getSpeechVoice()).toBe('alloy');
+    expect(manager.getRealtimeVoiceProvider()).toBe('openai');
+    expect(manager.getRealtimeVoiceModel()).toBe('gpt-realtime-2');
+    expect(manager.getRealtimeVoiceVoice()).toBe('marin');
+    expect(manager.getTranscriptionProvider()).toBe('openai');
+    expect(manager.getTranscriptionModel()).toBe('whisper-1');
     expect(access.workspaceContextService.restoreWorkspace).toHaveBeenCalledWith('workspace_1', 'session_abc');
   });
 
@@ -233,9 +279,13 @@ describe('ModelAgentManager', () => {
     access.selectedWorkspaceId = 'workspace_2';
     access.contextNotesManager.setNotes(['Spec.md']);
     manager.setThinkingSettings({ enabled: true, effort: 'medium' });
+    manager.setWebSearch(true);
     manager.setTemperature(0.35);
     manager.setAgentModel('openai', 'gpt-5');
     manager.setAgentThinkingSettings({ enabled: false, effort: 'medium' });
+    manager.setSpeechSettings('openai', 'gpt-4o-mini-tts', 'alloy');
+    manager.setRealtimeVoiceSettings('openai', 'gpt-realtime-2', 'marin');
+    manager.setTranscriptionModel('openai', 'whisper-1');
 
     await manager.saveToConversation('conv_2');
 
@@ -248,12 +298,73 @@ describe('ModelAgentManager', () => {
         contextNotes: ['Spec.md'],
         sessionId: 'session_existing',
         thinking: { enabled: true, effort: 'medium' },
+        webSearch: true,
         temperature: 0.35,
         agentProvider: 'openai',
         agentModel: 'gpt-5',
-        agentThinking: { enabled: false, effort: 'medium' }
+        agentThinking: { enabled: false, effort: 'medium' },
+        speechProvider: 'openai',
+        speechModel: 'gpt-4o-mini-tts',
+        speechVoice: 'alloy',
+        realtimeVoiceProvider: 'openai',
+        realtimeVoiceModel: 'gpt-realtime-2',
+        realtimeVoiceVoice: 'marin',
+        transcriptionProvider: 'openai',
+        transcriptionModel: 'whisper-1'
       })
     });
+  });
+
+  it('applies chat-scoped voice overrides over plugin defaults', () => {
+    const manager = new ModelAgentManager({}, createEvents());
+    manager.setSpeechSettings('openai', 'gpt-4o-mini-tts', 'alloy');
+    manager.setRealtimeVoiceSettings('openai', 'gpt-realtime-2', 'marin');
+    manager.setTranscriptionModel('openai', 'whisper-1');
+
+    const settings: LLMProviderSettings = {
+      providers: {
+        openai: {
+          enabled: true,
+          apiKey: 'test-key'
+        }
+      },
+      defaultModel: { provider: 'openai', model: 'gpt-4o' },
+      defaultSpeechModel: {
+        provider: 'openai',
+        model: 'tts-1',
+        voice: 'echo',
+        source: 'user'
+      },
+      defaultRealtimeVoiceModel: {
+        provider: 'openai',
+        model: 'gpt-realtime-1',
+        voice: 'cedar',
+        source: 'user'
+      },
+      defaultTranscriptionModel: {
+        provider: 'google',
+        model: 'gemini-transcribe'
+      }
+    };
+
+    expect(manager.applyChatVoiceOverrides(settings)).toEqual(expect.objectContaining({
+      defaultSpeechModel: {
+        provider: 'openai',
+        model: 'gpt-4o-mini-tts',
+        voice: 'alloy',
+        source: 'user'
+      },
+      defaultRealtimeVoiceModel: {
+        provider: 'openai',
+        model: 'gpt-realtime-2',
+        voice: 'marin',
+        source: 'user'
+      },
+      defaultTranscriptionModel: {
+        provider: 'openai',
+        model: 'whisper-1'
+      }
+    }));
   });
 
   it('binds the current session and rebuilds the prompt when setting workspace context', async () => {
@@ -295,7 +406,10 @@ describe('ModelAgentManager', () => {
 
     expect(manager.getSelectedWorkspaceId()).toBe('workspace_3');
     expect(manager.getLoadedWorkspaceData()).toEqual(workspaceData);
-    expect(access.workspaceContextService.loadSelectedWorkspace).toHaveBeenCalledWith('workspace_3', 'session_workspace');
+    expect(access.workspaceContextService.loadSelectedWorkspace).toHaveBeenCalledWith('workspace_3', 'session_workspace', undefined, { maxTokens: expect.any(Number) }, expect.any(Function));
+    const budget = access.workspaceContextService.loadSelectedWorkspace.mock.calls[0][3].maxTokens;
+    expect(budget).toBeGreaterThan(0);
+    expect(budget).toBeLessThan(128000 - 2048);
     expect(access.promptContextAssembler.buildSystemPrompt).toHaveBeenCalledWith(expect.objectContaining({
       selectedWorkspaceId: 'workspace_3',
       loadedWorkspaceData: workspaceData
@@ -303,6 +417,25 @@ describe('ModelAgentManager', () => {
     expect(events.onSystemPromptChanged).toHaveBeenCalledWith('workspace prompt');
   });
 
+  it('rejects a pending workspace selection when the conversation changes before validation', async () => {
+    const conversationService = { getConversation: jest.fn(async (id: string) => ({ metadata: { chatSettings: { sessionId: `${id}-session` } } })) };
+    const manager = new ModelAgentManager({}, createEvents(), conversationService);
+    const access = asManager(manager); manager.setCurrentConversationId('conv-old');
+    let release!: () => void; let entered!: () => void;
+    const delayed = new Promise<void>(resolve => { release = resolve; }); const started = new Promise<void>(resolve => { entered = resolve; });
+    const commits = jest.fn();
+    access.workspaceContextService = {
+      restoreWorkspace: jest.fn(), createEmptyState: jest.fn(),
+      loadSelectedWorkspace: jest.fn(async (_workspace, _session, _workflow, _budget, validate) => {
+        entered(); await delayed;
+        const result = await validate(null, { success: true, workspaceContext: { workspaceId: 'ws-old' }, data: { context: { name: 'Old' } } });
+        if (!result.ok) throw new Error(result.error.message);
+        commits(); return { selectedWorkspaceId: 'ws-old', workspaceContext: null, loadedWorkspaceData: {} };
+      }),
+    } as unknown as ModelAgentManagerWithSelectedModel['workspaceContextService'];
+    const pending = manager.setWorkspaceContext('ws-old'); await started; manager.setCurrentConversationId('conv-new'); release();
+    await expect(pending).rejects.toThrow('Conversation changed'); expect(commits).not.toHaveBeenCalled(); expect(manager.getSelectedWorkspaceId()).toBeNull();
+  });
   it('builds message options from the current model, prompt, workspace, session, and thinking state', async () => {
     const selectedModel = createModel('anthropic-claude-code', 'claude-sonnet-4-6');
     const conversationService = {

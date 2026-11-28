@@ -37,6 +37,8 @@ import {
   SyncResult
 } from '../../types/storage/HybridStorageTypes';
 import type { IMessageRepository } from '../repositories/interfaces/IMessageRepository';
+import type { IToolOperationRepository } from '../repositories/interfaces/IToolOperationRepository';
+import type { StateListOptions } from '../repositories/interfaces/IStateRepository';
 /**
  * Extended query options for flexible data retrieval
  */
@@ -112,6 +114,12 @@ export interface IStorageAdapter {
    * to normal readiness.
    */
   waitForQueryReady?(): Promise<boolean>;
+
+  /**
+   * This installation's persistent device id, as stamped on every event it
+   * writes. Optional: only the hybrid adapter has one.
+   */
+  getDeviceId?(): string;
 
   /**
    * Close the storage adapter and release resources
@@ -273,15 +281,30 @@ export interface IStorageAdapter {
   /**
    * Get states for a workspace or session
    *
+   * Result rows carry `isArchived` from SQLite (issue #219) so callers do not
+   * have to fetch each state's content to filter archived ones out. It is
+   * `undefined` only for rows migrated from a pre-v16 cache that have not been
+   * backfilled yet — for those, the content is still authoritative.
+   *
    * @param workspaceId - Workspace ID
    * @param sessionId - Optional session ID to filter by
-   * @param options - Pagination options
+   * @param options - Pagination and archive-filter options
    * @returns Paginated list of state metadata
    */
+  /**
+   * Resolve one state by name or id within a workspace, in SQL.
+   * Paginated list scans cannot see past the newest page; this can.
+   */
+  findState(
+    workspaceId: string,
+    identifier: string,
+    options?: { matchId?: boolean; caseSensitiveName?: boolean }
+  ): Promise<StateMetadata | null>;
+
   getStates(
     workspaceId: string,
     sessionId?: string,
-    options?: PaginationParams
+    options?: StateListOptions
   ): Promise<PaginatedResult<StateMetadata>>;
 
   /**
@@ -450,6 +473,9 @@ export interface IStorageAdapter {
     options?: PaginationParams
   ): Promise<PaginatedResult<MessageData>>;
 
+  /** Exact lookup for durable delivery deduplication without loading a transcript. */
+  getMessage?(id: string): Promise<MessageData | null>;
+
   /**
    * Add a new message to a conversation
    *
@@ -471,7 +497,7 @@ export interface IStorageAdapter {
   updateMessage(
     conversationId: string,
     messageId: string,
-    updates: Partial<MessageData>
+    updates: Omit<Partial<MessageData>, 'metadata'> & { metadata?: MessageData['metadata'] | null }
   ): Promise<void>;
 
   /**
@@ -526,6 +552,9 @@ export interface IStorageAdapter {
    * check for undefined.
    */
   readonly messages?: IMessageRepository;
+
+  /** Optional durable operation-receipt surface. */
+  readonly operations?: IToolOperationRepository;
 }
 
 /**

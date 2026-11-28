@@ -12,7 +12,7 @@ import { BaseAdapter } from '../adapters/BaseAdapter';
 import { ConversationContextBuilder } from '../../chat/ConversationContextBuilder';
 import { MCPToolExecution, IToolExecutor, ToolResult } from '../adapters/shared/ToolExecutionUtils';
 import { ProviderHttpError } from '../adapters/shared/ProviderHttpClient';
-import { TokenUsage, SupportedProvider, ToolCall as AdapterToolCall, GenerateOptions, LLMProviderError } from '../adapters/types';
+import { SupportedProvider, ToolCall as AdapterToolCall, GenerateOptions, LLMProviderError, StreamChunk } from '../adapters/types';
 import { ToolCall as ChatToolCall } from '../../../types/chat/ChatTypes';
 import { checkForTerminalTool } from './TerminalToolHandler';
 import {
@@ -21,25 +21,25 @@ import {
   GenerateOptionsInternal,
   StreamingOptions
 } from './ProviderMessageBuilder';
+import type { ChatRuntimeEvent } from '../runtime/ChatRuntimeEvent';
+import { mapProviderStreamChunk } from '../runtime/ProviderStreamEventMapper';
+import { streamWithOverloadRetry } from '../adapters/shared/OverloadRetry';
 
 // Union type for tool calls from different sources
 type ToolCallUnion = AdapterToolCall | ChatToolCall;
 
-export interface StreamYield {
-  chunk: string;
-  complete: boolean;
-  content: string;
-  toolCalls?: ChatToolCall[];
-  toolCallsReady?: boolean;
-  usage?: TokenUsage;
-  metadata?: Record<string, unknown>;
-  reasoning?: string;
-  reasoningComplete?: boolean;
+export type StreamYield = ChatRuntimeEvent;
+
+function preserveAnthropicResponseContent(chunk: StreamChunk, provider: string): void {
+  if (provider !== 'anthropic' || !chunk.complete || !chunk.toolCalls
+    || !Array.isArray(chunk.metadata?.anthropicResponseContent)) return;
+  const content = chunk.metadata.anthropicResponseContent as Array<Record<string, unknown>>;
+  chunk.toolCalls = chunk.toolCalls.map(call => ({ ...call, anthropic_response_content: content }));
 }
 
 export class ToolContinuationService {
-  // Safety limit for recursive tool calls
-  private readonly TOOL_ITERATION_LIMIT = 15;
+  // Number of individual tool calls allowed before asking the user to continue.
+  private readonly TOOL_CALL_LIMIT = 25;
 
   constructor(
     private toolExecutor: IToolExecutor | undefined,
@@ -81,72 +81,26 @@ export class ToolContinuationService {
     previousMessages: ConversationMessage[],
     userPrompt: string,
     generateOptions: GenerateOptionsInternal,
-    options: StreamingOptions | undefined,
-    initialUsage: TokenUsage | undefined
+    options: StreamingOptions | undefined
   ): AsyncGenerator<StreamYield, void, unknown> {
-    let completeToolCallsWithResults: ChatToolCall[] = [];
-    let toolIterationCount = 1;
+    const completeToolCallsWithResults: ChatToolCall[] = [];
 
     try {
-      // Step 1: Execute tools via MCP to get results
-      const mcpToolCalls = detectedToolCalls.map((tc) => ({
-        id: tc.id,
-        function: {
-          name: tc.function?.name || tc.name || '',
-          arguments: tc.function?.arguments || JSON.stringify(tc.parameters || {})
-        }
-      }));
-
-      const toolResults = await MCPToolExecution.executeToolCalls(
-        this.toolExecutor,
-        mcpToolCalls,
-        provider as SupportedProvider,
-        generateOptions.onToolEvent,
-        {
-          sessionId: options?.sessionId,
-          workspaceId: options?.workspaceId,
-          imageProvider: options?.imageProvider,
-          imageModel: options?.imageModel,
-          transcriptionProvider: options?.transcriptionProvider,
-          transcriptionModel: options?.transcriptionModel
-        }
+      const toolResults = yield* this.executeToolBatch(
+        provider, detectedToolCalls, generateOptions, options, completeToolCallsWithResults, 0
       );
-
-      // Small delay to allow file system operations to complete (prevents race conditions)
-      await new Promise(resolve => window.setTimeout(resolve, 100));
-
-      // Build complete tool calls with execution results
-	      completeToolCallsWithResults = detectedToolCalls.map(originalCall => {
-	        const result = toolResults.find(r => r.id === originalCall.id);
-	        return {
-	          id: originalCall.id,
-	          type: originalCall.type || 'function',
-	          name: originalCall.function?.name || originalCall.name,
-	          parameters: this.parseToolArguments(originalCall.function?.arguments),
-	          result: result?.result,
-	          success: result?.success || false,
-	          error: result?.error,
-	          executionTime: result?.executionTime,
-	          function: originalCall.function
-        };
-      });
+      if (!toolResults) {
+        yield { type: 'tool.snapshot', calls: completeToolCallsWithResults, ready: false, replace: true };
+        yield { type: 'turn.completed' };
+        return;
+      }
 
       // Step 1.5: Check for terminal tools (like subagent) that should stop the pingpong loop
       const terminalToolResult = checkForTerminalTool(completeToolCallsWithResults);
       if (terminalToolResult) {
-        yield {
-          chunk: terminalToolResult.message,
-          complete: false,
-          content: terminalToolResult.message,
-          toolCalls: completeToolCallsWithResults
-        };
-        yield {
-          chunk: '',
-          complete: true,
-          content: terminalToolResult.message,
-          toolCalls: completeToolCallsWithResults,
-          usage: initialUsage
-        };
+        yield { type: 'assistant.delta', text: terminalToolResult.message };
+        yield { type: 'tool.snapshot', calls: completeToolCallsWithResults, ready: false, replace: true };
+        yield { type: 'turn.completed' };
         return;
       }
 
@@ -165,30 +119,24 @@ export class ToolContinuationService {
         provider,
         previousMessages,
         detectedToolCalls,
-        toolResults
+        toolResults,
+        generateOptions.model
       );
 
       // Step 3: Start NEW stream with continuation (pingpong)
-      yield {
-        chunk: '\n\n',
-        complete: false,
-        content: '\n\n',
-        toolCalls: undefined
-      };
+      yield { type: 'assistant.delta', text: '\n\n' };
+      let responseCompleted = false;
+      let assistantResponseText = '';
 
-      let fullContent = '\n\n';
-
-      for await (const chunk of adapter.generateStreamAsync('', continuationOptions as unknown as GenerateOptions)) {
-        if (chunk.content) {
-          fullContent += chunk.content;
-
-          yield {
-            chunk: chunk.content,
-            complete: false,
-            content: fullContent,
-            toolCalls: undefined,
-            metadata: chunk.metadata
-          };
+      for await (const chunk of streamWithOverloadRetry(
+        () => adapter.generateStreamAsync('', continuationOptions as unknown as GenerateOptions),
+        options?.abortSignal,
+        provider
+      )) {
+        preserveAnthropicResponseContent(chunk, provider);
+        assistantResponseText += chunk.content;
+        for (const event of mapProviderStreamChunk(chunk)) {
+          yield event;
         }
 
         // Handle recursive tool calls (another pingpong iteration)
@@ -199,15 +147,6 @@ export class ToolContinuationService {
             function: tc.function || { name: '', arguments: '{}' }
           }));
 
-          yield {
-            chunk: '',
-            complete: false,
-            content: fullContent,
-            toolCalls: chatToolCalls,
-            toolCallsReady: chunk.complete || false,
-            metadata: chunk.metadata
-          };
-
           if (!chunk.complete) {
             continue;
           }
@@ -217,13 +156,6 @@ export class ToolContinuationService {
           // that actually produced these tool calls.
           this.persistLatestResponseId(provider, chunk, options);
 
-          // Check iteration limit before recursing
-          toolIterationCount++;
-          if (toolIterationCount > this.TOOL_ITERATION_LIMIT) {
-            yield* this.yieldToolLimitMessage(fullContent);
-            break;
-          }
-
           // Execute recursive tool calls
           yield* this.handleRecursiveToolCalls(
             adapter,
@@ -231,19 +163,30 @@ export class ToolContinuationService {
             chatToolCalls,
             updatedPreviousMessages,
             userPrompt,
-            generateOptions,
+            { ...continuationOptions, assistantResponseText },
             options,
-            completeToolCallsWithResults
+            completeToolCallsWithResults,
+            1
           );
         }
 
         if (chunk.complete) {
+          responseCompleted = true;
           this.persistLatestResponseId(provider, chunk, options);
           break;
         }
       }
 
+      if (!responseCompleted) {
+        throw new Error(`Provider '${provider}' ended a tool continuation without a response boundary.`);
+      }
+
     } catch (toolError) {
+      if ((toolError instanceof Error || toolError instanceof DOMException) && toolError.name === 'AbortError') {
+        yield { type: 'tool.snapshot', calls: completeToolCallsWithResults, ready: false, replace: true };
+        yield { type: 'turn.aborted', reason: toolError.message };
+        return;
+      }
       console.error('Streaming tool execution error:', {
         error: toolError,
         message: toolError instanceof Error ? toolError.message : String(toolError),
@@ -257,22 +200,23 @@ export class ToolContinuationService {
       });
 
       yield {
-        chunk: `\n\n❌ Tool execution failed: ${toolError instanceof Error ? toolError.message : String(toolError)}`,
-        complete: true,
-        content: `Tool execution failed: ${toolError instanceof Error ? toolError.message : String(toolError)}`,
-        toolCalls: undefined
+        type: 'assistant.delta',
+        text: `\n\n❌ Tool execution failed: ${toolError instanceof Error ? toolError.message : String(toolError)}`,
+      };
+      yield {
+        type: 'turn.failed',
+        error: {
+          message: toolError instanceof Error ? toolError.message : String(toolError),
+          provider,
+        },
       };
       return;
     }
 
-    // Yield final completion with complete tool calls and usage
-    yield {
-      chunk: '',
-      complete: true,
-      content: '',
-      toolCalls: completeToolCallsWithResults.length > 0 ? completeToolCallsWithResults : undefined,
-      usage: initialUsage
-    };
+    if (completeToolCallsWithResults.length > 0) {
+      yield { type: 'tool.snapshot', calls: completeToolCallsWithResults, ready: false, replace: true };
+    }
+    yield { type: 'turn.completed' };
   }
 
   /**
@@ -286,33 +230,135 @@ export class ToolContinuationService {
     userPrompt: string,
     generateOptions: GenerateOptionsInternal,
     options: StreamingOptions | undefined,
-    completeToolCallsWithResults: ChatToolCall[]
+    completeToolCallsWithResults: ChatToolCall[],
+    operationSequence: number
   ): AsyncGenerator<StreamYield, void, unknown> {
-    try {
-      // Convert recursive tool calls to MCP format
-      const recursiveMcpToolCalls = recursiveToolCalls.map((tc) => {
-        let argumentsStr = '';
+    const batchStart = completeToolCallsWithResults.length;
+    const recursiveToolResults = yield* this.executeToolBatch(
+      provider, recursiveToolCalls, generateOptions, options, completeToolCallsWithResults, operationSequence
+    );
+    if (!recursiveToolResults) return;
+    const recursiveCompleteToolCalls = completeToolCallsWithResults.slice(batchStart);
 
-        if (tc.function?.arguments) {
-          argumentsStr = tc.function.arguments;
-        } else if (tc.parameters) {
-          argumentsStr = JSON.stringify(tc.parameters);
-        } else {
-          argumentsStr = '{}';
+    const terminalToolResult = checkForTerminalTool(recursiveCompleteToolCalls);
+    if (terminalToolResult) {
+      yield { type: 'assistant.delta', text: terminalToolResult.message };
+      yield { type: 'tool.snapshot', calls: completeToolCallsWithResults, ready: false, replace: true };
+      return;
+    }
+
+    const recursiveContinuationOptions = this.messageBuilder.buildContinuationOptions(
+      provider,
+      userPrompt,
+      recursiveToolCalls,
+      recursiveToolResults,
+      previousMessages,
+      generateOptions,
+      options
+    );
+
+    const updatedPreviousMessages = this.updatePreviousMessagesWithToolExecution(
+      provider,
+      previousMessages,
+      recursiveToolCalls,
+      recursiveToolResults,
+      generateOptions.model
+    );
+
+    yield { type: 'assistant.delta', text: '\n\n' };
+    let recursiveToolCallsDetected: ChatToolCall[] = [];
+    let responseCompleted = false;
+    let assistantResponseText = '';
+
+    for await (const recursiveChunk of streamWithOverloadRetry(
+      () => adapter.generateStreamAsync('', recursiveContinuationOptions as unknown as GenerateOptions),
+      options?.abortSignal,
+      provider
+    )) {
+      preserveAnthropicResponseContent(recursiveChunk, provider);
+      assistantResponseText += recursiveChunk.content;
+      for (const event of mapProviderStreamChunk(recursiveChunk)) {
+        yield event;
+      }
+
+      if (recursiveChunk.toolCalls) {
+        const nestedChatToolCalls: ChatToolCall[] = recursiveChunk.toolCalls.map(tc => ({
+          ...tc,
+          type: tc.type || 'function',
+          function: tc.function || { name: '', arguments: '{}' }
+        }));
+
+        if (recursiveChunk.complete) {
+          recursiveToolCallsDetected = nestedChatToolCalls;
         }
+      }
 
-        return {
-          id: tc.id,
-          function: {
-            name: tc.function?.name || tc.name || '',
-            arguments: argumentsStr
-          }
-        };
-      });
+      if (recursiveChunk.complete) {
+        responseCompleted = true;
+        this.persistLatestResponseId(provider, recursiveChunk, options);
+        break;
+      }
+    }
 
-      const recursiveToolResults = await MCPToolExecution.executeToolCalls(
+    if (!responseCompleted) {
+      throw new Error(`Provider '${provider}' ended a recursive tool continuation without a response boundary.`);
+    }
+
+    if (recursiveToolCallsDetected.length > 0) {
+      yield* this.handleRecursiveToolCalls(
+        adapter,
+        provider,
+        recursiveToolCallsDetected,
+        updatedPreviousMessages,
+        userPrompt,
+        { ...recursiveContinuationOptions, assistantResponseText },
+        options,
+        completeToolCallsWithResults,
+        operationSequence + 1
+      );
+    }
+  }
+
+  /** Execute only the approved part of a batch, retaining remaining calls while paused. */
+  private async* executeToolBatch(
+    provider: string,
+    calls: ChatToolCall[],
+    generateOptions: GenerateOptionsInternal,
+    options: StreamingOptions | undefined,
+    completedCalls: ChatToolCall[],
+    operationSequence: number
+  ): AsyncGenerator<StreamYield, ToolResult[] | undefined, unknown> {
+    const results: ToolResult[] = [];
+    let offset = 0;
+    while (offset < calls.length) {
+      if (options?.abortSignal?.aborted) {
+        throw new DOMException('Generation aborted by user', 'AbortError');
+      }
+      if (completedCalls.length > 0 && completedCalls.length % this.TOOL_CALL_LIMIT === 0) {
+        if (!options?.onToolLimitReached) {
+          yield* this.yieldToolLimitMessage();
+          return undefined;
+        }
+        if (!await this.requestToolContinuation(completedCalls.length, options) || options.abortSignal?.aborted) {
+          throw new DOMException('Stopped by user', 'AbortError');
+        }
+      }
+
+      const remainingAllowance = this.TOOL_CALL_LIMIT - completedCalls.length % this.TOOL_CALL_LIMIT;
+      const batch = calls.slice(offset, offset + remainingAllowance);
+      const batchStart = completedCalls.length;
+      for (const call of batch) {
+        yield { type: 'tool.execution.started', operationId: call.id, call };
+      }
+      const batchResults = await MCPToolExecution.executeToolCalls(
         this.toolExecutor,
-        recursiveMcpToolCalls,
+        batch.map(call => ({
+          id: call.id,
+          function: {
+            name: call.function?.name || call.name || '',
+            arguments: call.function?.arguments || JSON.stringify(call.parameters || {}),
+          },
+        })),
         provider as SupportedProvider,
         generateOptions.onToolEvent,
         {
@@ -321,142 +367,74 @@ export class ToolContinuationService {
           imageProvider: options?.imageProvider,
           imageModel: options?.imageModel,
           transcriptionProvider: options?.transcriptionProvider,
-          transcriptionModel: options?.transcriptionModel
+          transcriptionModel: options?.transcriptionModel,
+          operationOrigin: options?.operationOrigin,
+          operationScopeId: options?.operationScopeId,
+          operationSequence,
+          conversationId: options?.conversationId,
+          messageId: options?.messageId,
+          turnId: options?.turnId,
         }
       );
-
-      // Small delay to allow file system operations to complete
+      results.push(...batchResults);
+      for (const call of batch) {
+        const result = batchResults.find(candidate => candidate.id === call.id);
+        const completed: ChatToolCall = {
+          ...call,
+          type: call.type || 'function',
+          name: call.function?.name || call.name,
+          parameters: call.parameters || this.parseToolArguments(call.function?.arguments),
+          result: result?.result,
+          success: result?.success || false,
+          error: result?.error,
+          executionTime: result?.executionTime,
+        };
+        completedCalls.push(completed);
+        yield { type: 'tool.execution.completed', operationId: completed.id, call: completed, success: completed.success === true };
+      }
+      offset += batch.length;
+      // A terminal result ends the parent turn before another slice or prompt.
+      if (checkForTerminalTool(completedCalls.slice(batchStart))) return results;
+      // Allow file operations to settle before the next provider continuation.
       await new Promise(resolve => window.setTimeout(resolve, 100));
-
-      // Build complete tool calls with recursive results
-      const recursiveCompleteToolCalls: ChatToolCall[] = recursiveToolCalls.map((tc, index) => ({
-        ...tc,
-        result: recursiveToolResults[index]?.result,
-        success: recursiveToolResults[index]?.success || false,
-        error: recursiveToolResults[index]?.error,
-        executionTime: recursiveToolResults[index]?.executionTime
-      }));
-
-      // Add recursive results to complete tool calls
-      completeToolCallsWithResults.push(...recursiveCompleteToolCalls);
-
-      // Check for terminal tools - stop recursion if found
-      const terminalToolResult = checkForTerminalTool(recursiveCompleteToolCalls);
-      if (terminalToolResult) {
-        yield {
-          chunk: terminalToolResult.message,
-          complete: false,
-          content: terminalToolResult.message,
-          toolCalls: completeToolCallsWithResults
-        };
-        yield {
-          chunk: '',
-          complete: true,
-          content: terminalToolResult.message,
-          toolCalls: completeToolCallsWithResults
-        };
-        return;
-      }
-
-      // Build continuation for recursive pingpong
-      const recursiveContinuationOptions = this.messageBuilder.buildContinuationOptions(
-        provider,
-        userPrompt,
-        recursiveToolCalls,
-        recursiveToolResults,
-        previousMessages,
-        generateOptions,
-        options
-      );
-
-      // Update previousMessages with this tool execution for next recursion
-      const updatedPreviousMessages = this.updatePreviousMessagesWithToolExecution(
-        provider,
-        previousMessages,
-        recursiveToolCalls,
-        recursiveToolResults
-      );
-
-      // Continue with another recursive stream
-      yield {
-        chunk: '\n\n',
-        complete: false,
-        content: '\n\n',
-        toolCalls: undefined
-      };
-
-      let fullContent = '\n\n';
-      let recursiveToolCallsDetected: ChatToolCall[] = [];
-
-      for await (const recursiveChunk of adapter.generateStreamAsync('', recursiveContinuationOptions as unknown as GenerateOptions)) {
-        if (recursiveChunk.content) {
-          fullContent += recursiveChunk.content;
-          yield {
-            chunk: recursiveChunk.content,
-            complete: false,
-            content: fullContent,
-            toolCalls: undefined,
-            metadata: recursiveChunk.metadata
-          };
-        }
-
-        // Handle nested recursive tool calls if any
-        if (recursiveChunk.toolCalls) {
-          const nestedChatToolCalls: ChatToolCall[] = recursiveChunk.toolCalls.map(tc => ({
-            ...tc,
-            type: tc.type || 'function',
-            function: tc.function || { name: '', arguments: '{}' }
-          }));
-
-          yield {
-            chunk: '',
-            complete: false,
-            content: fullContent,
-            toolCalls: nestedChatToolCalls,
-            toolCallsReady: recursiveChunk.complete || false,
-            metadata: recursiveChunk.metadata
-          };
-
-          // Store for execution after stream completes
-          if (recursiveChunk.complete && recursiveChunk.toolCallsReady) {
-            recursiveToolCallsDetected = nestedChatToolCalls;
-          }
-        }
-
-        if (recursiveChunk.complete) {
-          this.persistLatestResponseId(provider, recursiveChunk, options);
-          break;
-        }
-      }
-
-      // If the recursive stream ended with tool calls, handle them (nested recursion)
-      if (recursiveToolCallsDetected.length > 0) {
-        yield* this.handleRecursiveToolCalls(
-          adapter,
-          provider,
-          recursiveToolCallsDetected,
-          updatedPreviousMessages,
-          userPrompt,
-          generateOptions,
-          options,
-          completeToolCallsWithResults
-        );
-      }
-
-	    } catch {
-	      // Swallow expected errors during streaming (incomplete JSON)
-	    }
-	  }
+    }
+    return results;
+  }
 
   private parseToolArguments(argumentsJson: string | undefined): Record<string, unknown> {
     if (!argumentsJson) {
       return {};
     }
 
-    const parsed = JSON.parse(argumentsJson) as unknown;
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : {};
+    try {
+      const parsed = JSON.parse(argumentsJson) as unknown;
+      return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : {};
+    } catch {
+      // The executor already rejected this call. Keep its error and raw
+      // function.arguments so the model can correct it in the continuation.
+      return {};
+    }
+  }
+
+  private async requestToolContinuation(completedIterations: number, options: StreamingOptions): Promise<boolean> {
+    const signal = options.abortSignal;
+    if (signal?.aborted) return false;
+
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<boolean>(resolve => {
+      onAbort = () => resolve(false);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([
+        options.onToolLimitReached?.(completedIterations, signal) ?? Promise.resolve(false),
+        aborted,
+      ]);
+    } finally {
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
+    }
   }
 
   /**
@@ -466,7 +444,8 @@ export class ToolContinuationService {
     provider: string,
     previousMessages: ConversationMessage[],
     toolCalls: ToolCallUnion[],
-    toolResults: ToolResult[]
+    toolResults: ToolResult[],
+    model?: string
   ): ConversationMessage[] {
     const updatedMessages = ConversationContextBuilder.appendToolExecution(
       provider === 'anthropic' ? 'anthropic' :
@@ -474,7 +453,8 @@ export class ToolContinuationService {
       provider,
       toolCalls,
       toolResults,
-      previousMessages
+      previousMessages,
+      model
     );
 
     return updatedMessages as ConversationMessage[];
@@ -483,14 +463,9 @@ export class ToolContinuationService {
   /**
    * Yield tool iteration limit message
    */
-  private async* yieldToolLimitMessage(fullContent: string): AsyncGenerator<StreamYield, void, unknown> {
+  private async* yieldToolLimitMessage(): AsyncGenerator<StreamYield, void, unknown> {
     await Promise.resolve();
-    const limitMessage = `\n\nTOOL_LIMIT_REACHED: You have used ${this.TOOL_ITERATION_LIMIT} tool iterations. You must now ask the user if they want to continue with more tool calls. Explain what you've accomplished so far and what you still need to do.`;
-    yield {
-      chunk: limitMessage,
-      complete: false,
-      content: fullContent + limitMessage,
-      toolCalls: undefined
-    };
+    const limitMessage = `\n\nI've paused after ${this.TOOL_CALL_LIMIT} tool calls. Your progress is saved. Send a message when you'd like me to keep going.`;
+    yield { type: 'assistant.delta', text: limitMessage };
   }
 }

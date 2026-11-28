@@ -9,6 +9,7 @@
  */
 
 import { SupportedProvider } from '../types';
+import type { ToolExecutionOrigin } from '../../../../types/tools/ToolOperationTypes';
 
 export interface ToolCall {
   id: string;
@@ -37,7 +38,7 @@ export type ToolMessage =
       }>;
     }
   | {
-      role: 'function';
+      role: 'user';
       parts: Array<{
         functionResponse: {
           name?: string;
@@ -66,10 +67,17 @@ export interface ToolMetadata {
 export interface ToolExecutionContext {
   sessionId?: string;
   workspaceId?: string;
-  imageProvider?: 'google' | 'openrouter';
+  imageProvider?: 'google' | 'openrouter' | 'openai';
   imageModel?: string;
   transcriptionProvider?: string;
   transcriptionModel?: string;
+  operationOrigin?: ToolExecutionOrigin;
+  operationScopeId?: string;
+  /** Zero-based provider response index within one logical assistant turn. */
+  operationSequence?: number;
+  conversationId?: string;
+  messageId?: string;
+  turnId?: string;
 }
 
 /**
@@ -141,9 +149,10 @@ export class ToolExecutionUtils {
         ]
       }));
     } else if (provider === 'google') {
-      // Google Gemini format: role='function', parts array with functionResponse objects
+      // Google Gemini format: functionResponse parts in a 'user' turn (the
+      // legacy 'function' role is rejected by gemini-3.7-flash and 3.5-flash-lite)
       return toolResults.map(result => ({
-        role: 'function' as const,
+        role: 'user' as const,
         parts: [
           {
             functionResponse: {

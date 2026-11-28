@@ -6,8 +6,8 @@
  * 
  * Used by:
  * - BaseImageAdapter: Abstract base class for image adapters
- * - OpenAIImageAdapter: OpenAI gpt-image-1 implementation (available but disabled)
- * - GeminiImageAdapter: Google Imagen 4 implementation
+ * - OpenAIImageAdapter: OpenAI Images API (gpt-image-2 family)
+ * - GeminiImageAdapter: Google Nano Banana (Gemini image) implementation
  * - ImageGenerationService: Core orchestration service
  * - ImageFileManager: Vault file operations
  * - GenerateImageMode: MCP interface mode
@@ -15,19 +15,45 @@
 
 import { CostDetails, LLMProviderError } from '../adapters/types';
 
+/**
+ * The default image model, shared by Google direct and OpenRouter (both catalog
+ * it under this id, first in their catalogs). Every fallback reads this
+ * constant; do not repeat the literal. Google recommends Nano Banana 2.1 over
+ * gemini-3.1-flash-image (now deprecated, no shutdown date) at half the price.
+ */
+export const DEFAULT_IMAGE_MODEL = 'gemini-nano-banana-2.1';
+
 // Core image generation parameter interfaces
 export interface ImageGenerationParams {
   prompt: string;
-  provider: 'google' | 'openrouter'; // Google direct or OpenRouter routing
-  model?: string; // gemini-2.5-flash-image, gemini-3-pro-image-preview, flux-2-pro, flux-2-flex
+  provider: 'google' | 'openrouter' | 'openai'; // Google direct, OpenRouter routing, or OpenAI direct
+  model?: string; // Internal id from the adapter catalog, e.g. gemini-3.1-flash-image, flux-2-pro
   size?: string; // Legacy support for pixel dimensions (converted to aspectRatio)
   aspectRatio?: AspectRatio; // Nano Banana aspect ratios
-  numberOfImages?: number; // 1-4 images
-  imageSize?: NanoBananaImageSize; // Image resolution: 1K, 2K, or 4K
-  referenceImages?: string[]; // Vault-relative paths (max 3 for 2.5-flash, max 14 for 3-pro)
+  numberOfImages?: number; // Accepted from older callers and reported as ignored: every request makes one image
+  imageSize?: NanoBananaImageSize; // Image resolution: 512px, 1K, 2K, or 4K (per-model availability)
+  referenceImages?: string[]; // Vault-relative paths; per-model limit enforced by the adapter (14 for the Gemini 3.x family)
+  complexity?: ImageComplexity; // How much the model plans before rendering; models without it warn and ignore it
+  outputFormat?: ImageVectorOrAnimationFormat; // Omit for a raster image in the provider's usual format
+  frameCount?: number; // GIF only
+  frameDurationMs?: number; // GIF only
+  markupImage?: string; // Vault-relative transparent PNG annotating the first reference image
   savePath: string; // vault relative path
   sessionId?: string;
   context?: string;
+}
+
+// How much the model plans before rendering. OpenAI bills it no differently.
+export type ImageComplexity = 'low' | 'medium' | 'high';
+
+// Output formats beyond the raster ones every image model produces.
+export type ImageVectorOrAnimationFormat = 'svg' | 'gif';
+
+// Request features that only some image models offer.
+export interface ImageModelFeatures {
+  complexity?: boolean;
+  svgAndGif?: boolean;
+  markup?: boolean;
 }
 
 // Nano Banana image resolution sizes
@@ -36,7 +62,7 @@ export type NanoBananaImageSize = '512px' | '1K' | '2K' | '4K';
 // Image generation response from adapters
 export interface ImageGenerationResponse {
   imageData: Buffer;
-  format: 'png' | 'jpeg' | 'webp';
+  format: 'png' | 'jpeg' | 'webp' | ImageVectorOrAnimationFormat;
   dimensions: { width: number; height: number };
   metadata: Record<string, unknown>;
   usage?: ImageUsage;
@@ -111,7 +137,7 @@ export interface ImageGenerationResult {
 
 // Provider-specific configuration
 export interface ImageProviderConfig {
-  provider: 'openai' | 'google'; // OpenAI available but not active
+  provider: 'openai' | 'google';
   apiKey: string;
   baseUrl?: string;
   defaultModel?: string;
@@ -139,7 +165,7 @@ export interface ImageBuffer {
   };
 }
 
-// OpenAI specific types (available but not active)
+// OpenAI specific types
 export interface OpenAIImageGenerationRequest {
   model: 'gpt-5.2'; // Model that supports image_generation tool
   input: string;
@@ -180,11 +206,11 @@ export interface GoogleRequestContent {
 
 export interface GoogleImageConfig {
   aspectRatio?: string;
-  imageSize?: '1K' | '2K' | '4K';
+  imageSize?: '512' | '1K' | '2K' | '4K'; // wire value; '512px' is mapped to '512'
 }
 
 export interface GoogleImageGenerationRequest {
-  model: 'gemini-2.5-flash-image' | 'gemini-3-pro-image-preview' | 'gemini-3.1-flash-image-preview';
+  model: string; // Gemini image model id, see GeminiImageAdapter.modelSpecs
   contents: GoogleRequestContent[];
   generationConfig?: {
     responseModalities?: ('TEXT' | 'IMAGE')[];
@@ -236,16 +262,30 @@ export class ImageGenerationError extends LLMProviderError {
 }
 
 // Supported providers and models
-export type ImageProvider = 'openai' | 'google' | 'openrouter'; // OpenAI available but not active
+export type ImageProvider = 'openai' | 'google' | 'openrouter';
 
 export type ImageModel =
-  | 'gpt-image-1'              // OpenAI (available but not active)
-  | 'gemini-2.5-flash-image'   // Google Nano Banana (fast)
-  | 'gemini-3-pro-image-preview' // Google Nano Banana Pro (advanced)
-  | 'gemini-3.1-flash-image-preview' // Google Nano Banana 2 (flash speed, pro quality)
-  | 'gpt-5-image'                    // OpenAI GPT-5 Image (OpenRouter only)
+  | 'gpt-image-2.5-sunburst'  // OpenAI GPT Image 2.5 Sunburst (OpenAI direct)
+  | 'gpt-image-2.5-flare'     // OpenAI GPT Image 2.5 Flare (OpenAI direct)
+  | 'gpt-image-2.6-sunburst'  // OpenAI GPT Image 2.6 Sunburst (OpenAI direct and OpenRouter)
+  | 'gpt-image-2.6-flare'     // OpenAI GPT Image 2.6 Flare (OpenAI direct and OpenRouter)
+  | 'gpt-5.4-image-2'                // OpenAI GPT-5.4 Image 2 (OpenRouter only)
   | 'flux-2-pro'                     // Black Forest Labs FLUX.2 Pro (OpenRouter only)
-  | 'flux-2-flex';                   // Black Forest Labs FLUX.2 Flex (OpenRouter only)
+  | 'flux-2-flex'                    // Black Forest Labs FLUX.2 Flex (OpenRouter only)
+  | 'flux-2-klein-4b'                // Black Forest Labs FLUX.2 Klein 4B (OpenRouter only)
+  | 'gemini-3.1-flash-image'         // Google Nano Banana 2, GA id (deprecated by Google in favour of 2.1, no shutdown date)
+  | 'gemini-3.1-flash-lite-image'    // Google Nano Banana 2 Lite (Google direct and OpenRouter)
+  | 'gemini-3-pro-image'             // Google Nano Banana Pro, GA id (Google direct and OpenRouter)
+  | 'gpt-image-2'                    // OpenAI GPT Image 2 (OpenRouter, and the OpenAI adapter)
+  | 'seedream-4.5'                   // ByteDance Seedream 4.5 (OpenRouter only)
+  | 'seedream-5-lite'                // ByteDance Seedream 5.0 Lite (OpenRouter only)
+  | 'gemini-nano-banana-2.1'         // Google Nano Banana 2.1, the default (Google direct and OpenRouter)
+  | 'flux-3-image'                   // Black Forest Labs FLUX.3 Image (OpenRouter only)
+  | 'seedream-5-pro'                 // ByteDance Seedream 5.0 Pro (OpenRouter only)
+  | 'seedream-5-flash'               // ByteDance Seedream 5.0 Flash (OpenRouter only)
+  | 'mai-image-2.6'                  // Microsoft MAI-Image-2.6 (OpenRouter only)
+  | 'grok-imagine-image-2.0'         // xAI Grok Imagine Image 2.0 (OpenRouter only)
+  | 'qwen-image-3';                  // Qwen Image 3 (OpenRouter only)
 
 // Aspect ratio constants for Nano Banana models
 export enum AspectRatio {
@@ -265,12 +305,20 @@ export enum AspectRatio {
   ULTRA_WIDE_8_1 = '8:1'
 }
 
+// Which ratios a model takes, by the sets catalogs share. Every catalog entry
+// names one, sourced from the provider's own listing or a live rejection.
+export const ALL_ASPECT_RATIOS: readonly string[] = Object.values(AspectRatio);
+/** Without the extreme 1:4, 4:1, 1:8 and 8:1. */
+export const STANDARD_ASPECT_RATIOS: readonly string[] = ALL_ASPECT_RATIOS.filter(ratio => !['1:4', '4:1', '1:8', '8:1'].includes(ratio));
+/** STANDARD without 4:5 and 5:4. */
+export const CORE_ASPECT_RATIOS: readonly string[] = STANDARD_ASPECT_RATIOS.filter(ratio => !['4:5', '5:4'].includes(ratio));
+
 // Image size presets
 export const IMAGE_SIZES = {
   SQUARE_1024: '1024x1024',
   PORTRAIT: '1024x1536',  // Supported by both providers
   LANDSCAPE: '1536x1024', // Supported by both providers
-  AUTO: 'auto'            // OpenAI automatic sizing (available but not active)
+  AUTO: 'auto'            // OpenAI automatic sizing
 } as const;
 
 export type ImageSize = typeof IMAGE_SIZES[keyof typeof IMAGE_SIZES];

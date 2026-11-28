@@ -2,6 +2,7 @@ import {
   CompactedContext,
   CompactedTranscriptCoverageRef
 } from './ContextCompactionService';
+import { compactionContextText } from './CompactionContext';
 
 export interface CompactionFrontierRecord extends CompactedContext {
   level?: number;
@@ -49,6 +50,18 @@ export class CompactionFrontierService {
     frontier: CompactedContext[],
     record: CompactedContext
   ): CompactionFrontierRecord[] {
+    // A complete saved state or handoff incorporates the previous frontier.
+    // Keep it intact rather than reducing it to a 220-character meta-summary.
+    if (record.savedState || record.supersedesFrontier) {
+      const replacement: CompactionFrontierRecord = {
+        ...record,
+        transcriptCoverageAncestry: this.uniqueCoverageRefs([
+          ...frontier.flatMap(existing => this.getCoverageAncestry(this.normalizeRecord(existing))),
+          ...this.getCoverageAncestry(this.normalizeRecord(record))
+        ])
+      };
+      return [this.normalizeRecord(replacement)];
+    }
     return this.enforceBudget([
       ...frontier.map(existing => this.normalizeRecord(existing)),
       this.normalizeRecord(record)
@@ -94,6 +107,9 @@ export class CompactionFrontierService {
       .map(record => record.mergedRecordCount ?? 1)
       .reduce((total, count) => total + count, 0);
     const nextLevel = Math.max(...normalizedRecords.map(record => record.level ?? 0)) + 1;
+    // Summaries may shrink, but their transcript boundary must survive merging.
+    // Older records may predate boundaries; retain the newest known one.
+    const boundaryRecord = [...normalizedRecords].reverse().find(record => record.boundaryMessageId);
 
     return {
       summary: this.buildMetaSummary(normalizedRecords),
@@ -102,6 +118,8 @@ export class CompactionFrontierService {
       filesReferenced: uniqueFiles,
       topics: uniqueTopics,
       compactedAt: normalizedRecords[normalizedRecords.length - 1].compactedAt,
+      boundaryMessageId: boundaryRecord?.boundaryMessageId,
+      boundaryMode: boundaryRecord?.boundaryMode,
       level: nextLevel,
       mergedRecordCount,
       transcriptCoverageAncestry,
@@ -125,7 +143,7 @@ export class CompactionFrontierService {
       .map(ref => `${ref.conversationId}:${ref.startSequenceNumber}-${ref.endSequenceNumber}`)
       .join(' ');
     const rawText = [
-      record.summary,
+      compactionContextText(record),
       record.filesReferenced.join(' '),
       record.topics.join(' '),
       coverageText

@@ -7,6 +7,7 @@
  * Updated June 17, 2025 with modular provider structure
  */
 
+import { Platform } from 'obsidian';
 import { ModelSpec } from './modelTypes';
 import { OPENAI_MODELS, OPENAI_DEFAULT_MODEL } from './openai/OpenAIModels';
 import { GOOGLE_MODELS, GOOGLE_DEFAULT_MODEL } from './google/GoogleModels';
@@ -14,10 +15,11 @@ import { ANTHROPIC_MODELS, ANTHROPIC_DEFAULT_MODEL } from './anthropic/Anthropic
 import { MISTRAL_MODELS, MISTRAL_DEFAULT_MODEL } from './mistral/MistralModels';
 import { OPENROUTER_MODELS, OPENROUTER_DEFAULT_MODEL } from './openrouter/OpenRouterModels';
 import { REQUESTY_MODELS, REQUESTY_DEFAULT_MODEL } from './requesty/RequestyModels';
+import { PERPLEXITY_MODELS, PERPLEXITY_DEFAULT_MODEL } from './perplexity/PerplexityModels';
 import { GROQ_MODELS, GROQ_DEFAULT_MODEL } from './groq/GroqModels';
 import { OPENAI_CODEX_MODELS, OPENAI_CODEX_DEFAULT_MODEL } from './openai-codex/OpenAICodexModels';
 import { ANTHROPIC_CLAUDE_CODE_MODELS, ANTHROPIC_CLAUDE_CODE_DEFAULT_MODEL } from './anthropic-claude-code/AnthropicClaudeCodeModels';
-import { GOOGLE_GEMINI_CLI_MODELS, GOOGLE_GEMINI_CLI_DEFAULT_MODEL } from './google-gemini-cli/GoogleGeminiCliModels';
+import { GOOGLE_GEMINI_CLI_MODELS, GOOGLE_GEMINI_CLI_DEFAULT_MODEL, ANTIGRAVITY_PRINT_DEFAULT_MODEL } from './google-gemini-cli/GoogleGeminiCliModels';
 import { GITHUB_COPILOT_MODELS, GITHUB_COPILOT_DEFAULT_MODEL } from './github-copilot/GithubCopilotModels';
 import { DEEPSEEK_MODELS, DEEPSEEK_DEFAULT_MODEL } from './deepseek/DeepSeekModels';
 import type { LLMProviderSettings } from '../../../types';
@@ -48,6 +50,7 @@ export const AI_MODELS: Record<string, ModelSpec[]> = {
   mistral: MISTRAL_MODELS,
   openrouter: OPENROUTER_MODELS,
   requesty: REQUESTY_MODELS,
+  perplexity: PERPLEXITY_MODELS,
   groq: GROQ_MODELS,
   'github-copilot': GITHUB_COPILOT_MODELS,
   deepseek: DEEPSEEK_MODELS
@@ -59,40 +62,12 @@ export const AI_MODELS: Record<string, ModelSpec[]> = {
 export class ModelRegistry {
   /**
    * Get all models for a specific provider
-   * For Ollama, returns user-configured model dynamically
-   * For LM Studio, returns empty array (models discovered via adapter.listModels())
+   * For Ollama and LM Studio, returns empty array (models discovered via adapter.listModels())
    */
-  static getProviderModels(provider: string, settings?: LLMProviderSettings): ModelSpec[] {
-    // Special handling for Ollama - user-configured models only
-    if (provider === 'ollama') {
-      const ollamaModel = settings?.providers?.ollama?.ollamaModel;
-
-      if (!ollamaModel || !ollamaModel.trim()) {
-        return []; // No models if not configured
-      }
-
-      // Create dynamic ModelSpec for user's configured model
-      return [{
-        provider: 'ollama',
-        name: ollamaModel,
-        apiName: ollamaModel,
-        contextWindow: 128000, // Fixed reasonable default
-        maxTokens: 4096,
-        inputCostPerMillion: 0,
-        outputCostPerMillion: 0,
-        capabilities: {
-          supportsJSON: false,
-          supportsImages: ollamaModel.includes('vision') || ollamaModel.includes('llava'),
-          supportsFunctions: false,
-          supportsStreaming: true,
-          supportsThinking: false
-        }
-      }];
-    }
-
-    // Special handling for LM Studio - models discovered dynamically
+  static getProviderModels(provider: string, _settings?: LLMProviderSettings): ModelSpec[] {
+    // Special handling for Ollama and LM Studio - models discovered dynamically
     // Return empty array here; models will be loaded via adapter.listModels()
-    if (provider === 'lmstudio') {
+    if (provider === 'ollama' || provider === 'lmstudio') {
       return [];
     }
 
@@ -228,12 +203,13 @@ export const DEFAULT_MODELS: Record<string, string> = {
   openai: OPENAI_DEFAULT_MODEL,
   'openai-codex': OPENAI_CODEX_DEFAULT_MODEL,
   'anthropic-claude-code': ANTHROPIC_CLAUDE_CODE_DEFAULT_MODEL,
-  'google-gemini-cli': GOOGLE_GEMINI_CLI_DEFAULT_MODEL,
+  'google-gemini-cli': Platform.isWin ? ANTIGRAVITY_PRINT_DEFAULT_MODEL : GOOGLE_GEMINI_CLI_DEFAULT_MODEL,
   google: GOOGLE_DEFAULT_MODEL,
   anthropic: ANTHROPIC_DEFAULT_MODEL,
   mistral: MISTRAL_DEFAULT_MODEL,
   openrouter: OPENROUTER_DEFAULT_MODEL,
   requesty: REQUESTY_DEFAULT_MODEL,
+  perplexity: PERPLEXITY_DEFAULT_MODEL,
   groq: GROQ_DEFAULT_MODEL,
   'github-copilot': GITHUB_COPILOT_DEFAULT_MODEL,
   deepseek: DEEPSEEK_DEFAULT_MODEL

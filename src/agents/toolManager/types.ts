@@ -33,9 +33,13 @@ export interface CliToolSchema {
   tool: string;
   description: string;
   command: string;
-  usage: string;
-  arguments: CliArgumentSchema[];
-  examples: string[];
+  // usage/arguments/examples are present only for FULL schemas (a specific "agent tool"
+  // request). Broad discovery (`--help` or an agent-level selector) returns COMPACT
+  // entries with just the command + description — the model drills into a named tool to
+  // get its full signature. This keeps a `--help` listing from dumping every tool's args.
+  usage?: string;
+  arguments?: CliArgumentSchema[];
+  examples?: string[];
 }
 
 export interface GetToolsParams {
@@ -64,6 +68,17 @@ export interface GetToolsResult extends CommonResult {
   error?: string;
   data?: {
     tools: CliToolSchema[];
+    // Live list of every workspace that exists ("default" first). Echoed on every
+    // discovery call so the model picks a real workspace instead of inventing one
+    // from the user's phrasing.
+    workspaces?: string[];
+    workspaceDetails?: import('../../services/workspace/WorkspaceSummaryService').WorkspaceDiscoverySummary[];
+    workspaceStatus?: 'ready' | 'unavailable';
+    workspacesTruncated?: boolean;
+    workspacesNote?: string;
+    // Present when `tools` are compact (broad discovery) — tells the model how to get
+    // full arguments for a specific tool before calling it.
+    note?: string;
   };
 }
 
@@ -84,6 +99,19 @@ export interface UseToolParams {
    */
   tool?: string;
   strategy?: 'serial' | 'parallel';
+
+  /**
+   * Stable caller-supplied identity for retry suppression. Reuse only when
+   * retrying the exact same command payload.
+   */
+  operationId?: string;
+
+  /**
+   * Verbatim payloads referenced from the tool string as `@key`. Substituted
+   * after tokenization with NO escape processing, so backslashes, quotes, and
+   * newlines survive exactly as written. Optional.
+   */
+  values?: Record<string, string>;
 }
 
 export interface NormalizedUseToolParams {
@@ -117,7 +145,7 @@ export function getTopLevelToolContextSchema(): Record<string, unknown> {
   return {
     workspaceId: {
       type: 'string',
-      description: 'Workspace ID. Use "default" for the global workspace. Do not invent workspace IDs.'
+      description: 'Workspace name or ID. Required, and must be non-empty — an empty string is rejected, not read as "default". Use "default" for the global workspace. Do not invent workspace IDs.'
     },
     sessionId: {
       type: 'string',

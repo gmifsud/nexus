@@ -11,26 +11,158 @@ import { CommonResult, CommonParameters } from '../../../types';
 import { createResult } from '../../../utils/schemaUtils';
 import { ImageGenerationService } from '../../../services/llm/ImageGenerationService';
 import { 
-  AspectRatio
+  AspectRatio,
+  ImageComplexity,
+  ImageVectorOrAnimationFormat
 } from '../../../services/llm/types/ImageTypes';
 import { SchemaBuilder } from '../../../utils/schemas/SchemaBuilder';
 import { Vault } from 'obsidian';
 import { LLMProviderSettings } from '../../../types/llm/ProviderTypes';
+import {
+  describeRetiredModelSubstitution,
+  getRetiredImageModel,
+  type RetiredModel
+} from '../../../services/llm/types/RetiredMediaModels';
+import { ALL_ASPECT_RATIOS, DEFAULT_IMAGE_MODEL, ImageProvider, NanoBananaImageSize } from '../../../services/llm/types/ImageTypes';
+import {
+  getConfiguredImageProviders,
+  ImageModelCapability,
+  listImageModelCapabilities
+} from '../../../services/llm/imageModelCapabilities';
+import { describeModelsByProvider, groupModels, joinWithOr } from '../../../services/llm/mediaModelText';
+
+const PROVIDER_PHRASES: Record<ImageProvider, string> = {
+  google: 'Google Nano Banana',
+  openai: 'OpenAI GPT Image',
+  openrouter: 'any OpenRouter image model'
+};
+
+const IMAGE_SIZE_ORDER: NanoBananaImageSize[] = ['512px', '1K', '2K', '4K'];
+
+/**
+ * Parameters that only some models take. Each appears only when a provider with
+ * a key has a model that accepts it, and names those models, so nothing here goes
+ * stale when a catalog changes. executePrompts shares this for its image requests.
+ */
+export function buildImageCapabilityProperties(models: ImageModelCapability[]): Record<string, unknown> {
+  const properties: Record<string, unknown> = {};
+
+  if (models.length > 0) {
+    properties.aspectRatio = {
+      type: 'string',
+      enum: ALL_ASPECT_RATIOS.filter(ratio => models.some(model => model.aspectRatios.includes(ratio))),
+      description: `Aspect ratio for the generated image. Supported per model: ${groupModels(models, model => model.aspectRatios.join(', '))}`
+    };
+  }
+
+  const sized = models.filter(model => model.imageSizes.length > 0);
+  if (sized.length > 0) {
+    properties.imageSize = {
+      type: 'string',
+      enum: IMAGE_SIZE_ORDER.filter(size => sized.some(model => model.imageSizes.includes(size))),
+      description: `Image resolution. Models not listed do not take one. ${groupModels(sized, model => model.imageSizes.join(', '))}`
+    };
+  }
+
+  const withReferences = models.filter(model => model.maxReferenceImages > 0);
+  if (withReferences.length > 0) {
+    properties.referenceImages = {
+      type: 'array',
+      items: { type: 'string' },
+      maxItems: Math.max(...withReferences.map(model => model.maxReferenceImages)),
+      description: `Reference images for style/composition. Most per model: ${groupModels(withReferences, model => String(model.maxReferenceImages))}`
+    };
+  }
+
+  const withComplexity = models.filter(model => model.features.complexity);
+  if (withComplexity.length > 0) {
+    properties.complexity = {
+      type: 'string',
+      enum: ['low', 'medium', 'high'],
+      description: `How much the model plans before rendering. Omitted means high. Lower is faster and suits focused edits; higher helps dense text and complex layouts but can introduce unwanted changes. Same price at every level. Only on ${describeModelsByProvider(withComplexity)}`
+    };
+  }
+
+  const withSvgAndGif = models.filter(model => model.features.svgAndGif);
+  if (withSvgAndGif.length > 0) {
+    properties.outputFormat = {
+      type: 'string',
+      enum: ['svg', 'gif'],
+      description: `Make an editable SVG or an animated GIF instead of a raster image. Cannot use referenceImages. SVG is slow (up to a few minutes). For GIF, describe the motion and loop in the prompt. Omit for a raster image. Set provider and model to one of ${describeModelsByProvider(withSvgAndGif)}`
+    };
+    properties.frameCount = {
+      type: 'number',
+      minimum: 2,
+      maximum: 16,
+      description: 'Frames in the animation (default 9). Only with outputFormat gif.'
+    };
+    properties.frameDurationMs = {
+      type: 'number',
+      minimum: 20,
+      description: 'Milliseconds per frame, rounded to 10 (default 200). Only with outputFormat gif.'
+    };
+  }
+
+  const withMarkup = models.filter(model => model.features.markup);
+  if (withMarkup.length > 0) {
+    properties.markupImage = {
+      type: 'string',
+      description: `Vault path of a transparent PNG with circles or sketches showing where to edit the first reference image. Must match that image's width and height. Requires referenceImages. Say in the prompt to remove the marks from the result. Set provider and model to one of ${describeModelsByProvider(withMarkup)}`
+    };
+  }
+
+  return properties;
+}
+
+/** The savePath pattern for these models: SVG and GIF only when one can make them. */
+export function buildImageSavePathPattern(models: ImageModelCapability[]): string {
+  const extensions = ['png', 'jpg', 'jpeg', 'webp', ...(models.some(model => model.features.svgAndGif) ? ['svg', 'gif'] : [])];
+  return `^[^/].*\\.(${extensions.join('|')})$`;
+}
+
+/**
+ * The one-line description an agent sees before it asks for the full schema,
+ * so it has to mention an output type or an agent asked for one will not look.
+ * Written only from the providers that have a key.
+ */
+export function buildGenerateImageDescription(providers: readonly ImageProvider[]): string {
+  const models = listImageModelCapabilities(providers);
+  const sentences = [
+    `Generate images with ${joinWithOr(providers.map(provider => PROVIDER_PHRASES[provider])) || 'a configured image provider'}.`,
+    'Supports reference images for style/composition guidance.'
+  ];
+  const svgAndGif = models.filter(model => model.features.svgAndGif);
+  if (svgAndGif.length > 0) {
+    sentences.push(`Can also make SVG and animated GIF files (${describeModelsByProvider(svgAndGif)}).`);
+  }
+  const markup = models.filter(model => model.features.markup);
+  if (markup.length > 0) {
+    sentences.push(`Can edit from an annotated overlay (${describeModelsByProvider(markup)}).`);
+  }
+  return sentences.join(' ');
+}
 
 export interface GenerateImageParams extends CommonParameters {
   prompt: string;
-  provider?: 'google' | 'openrouter'; // Defaults to user settings or first available provider
+  provider?: 'google' | 'openrouter' | 'openai'; // Defaults to user settings or first available provider
   model?: string; // Defaults to user settings or first available model for the provider
   aspectRatio?: AspectRatio;
   numberOfImages?: number;
   imageSize?: '512px' | '1K' | '2K' | '4K';
   referenceImages?: string[]; // Vault-relative paths to reference images
+  complexity?: ImageComplexity;
+  outputFormat?: ImageVectorOrAnimationFormat;
+  frameCount?: number;
+  frameDurationMs?: number;
+  markupImage?: string; // Vault-relative transparent PNG annotating the first reference image
   savePath: string;
 }
 
 export interface GenerateImageModeResult extends CommonResult {
   data?: {
     imagePath: string;
+    /** Present when the requested model was retired and its successor was used. */
+    note?: string;
   };
 }
 
@@ -48,7 +180,7 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
     super(
       'generateImage',
       'Generate Image',
-      'Generate images using Google Nano Banana models (direct or via OpenRouter). Supports reference images for style/composition guidance.',
+      buildGenerateImageDescription(getConfiguredImageProviders(dependencies?.llmSettings)),
       '2.1.0'
     );
 
@@ -83,6 +215,7 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
    */
   setLLMSettings(llmSettings: LLMProviderSettings): void {
     this.llmSettings = llmSettings;
+    this.description = buildGenerateImageDescription(getConfiguredImageProviders(llmSettings));
     this.initializeImageService();
   }
 
@@ -114,12 +247,12 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
         return createResult<GenerateImageModeResult>(
           false,
           undefined,
-          'No image generation providers available. Please configure a Google or OpenRouter API key in plugin settings.'
+          'No image generation providers available. Please configure a Google, OpenAI or OpenRouter API key in plugin settings.'
         );
       }
 
       // Apply defaults from user settings, falling back to first available provider/model
-      const { provider, model } = this.resolveDefaults(params.provider, params.model);
+      const { provider, model, retiredModel } = this.resolveDefaults(params.provider, params.model);
 
       // Validate parameters
       const validation = this.imageService.validateParams({
@@ -130,6 +263,11 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
         numberOfImages: params.numberOfImages,
         imageSize: params.imageSize,
         referenceImages: params.referenceImages,
+        complexity: params.complexity,
+        outputFormat: params.outputFormat,
+        frameCount: params.frameCount,
+        frameDurationMs: params.frameDurationMs,
+        markupImage: params.markupImage,
         savePath: params.savePath,
         sessionId: 'default',
         context: ''
@@ -141,7 +279,7 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
         return createResult<GenerateImageModeResult>(
           false,
           undefined,
-          `Parameter validation failed: ${validation.errors.join(', ')}. Available providers: ${availableProviders.join(', ')}. Available models: ${availableModels.join(', ')}`
+          `Parameter validation failed: ${[...validation.errors, ...this.describeUnavailableFeatures(params)].join(', ')}. Available providers: ${availableProviders.join(', ')}. Available models: ${availableModels.join(', ')}`
         );
       }
 
@@ -154,6 +292,11 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
         numberOfImages: params.numberOfImages,
         imageSize: params.imageSize,
         referenceImages: params.referenceImages,
+        complexity: params.complexity,
+        outputFormat: params.outputFormat,
+        frameCount: params.frameCount,
+        frameDurationMs: params.frameDurationMs,
+        markupImage: params.markupImage,
         savePath: params.savePath,
         sessionId: 'default',
         context: ''
@@ -167,10 +310,20 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
         );
       }
 
-      // Return lean result - just the path
+      // Return lean result - just the path, plus a note when a retired model
+      // id was swapped for its successor or a parameter had no effect
+      const notes = [
+        ...(retiredModel ? [describeRetiredModelSubstitution(retiredModel)] : []),
+        ...(validation.warnings ?? [])
+      ];
       return createResult<GenerateImageModeResult>(
         true,
-        result.data ? { imagePath: result.data.imagePath } : undefined
+        result.data
+          ? {
+            imagePath: result.data.imagePath,
+            ...(notes.length > 0 ? { note: notes.join(' ') } : {})
+          }
+          : undefined
       );
 
     } catch (error) {
@@ -182,6 +335,27 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
     }
   }
 
+  /** Models that can serve a request right now, from the providers with a key. */
+  private getAvailableCapabilities(): ImageModelCapability[] {
+    return listImageModelCapabilities(this.imageService?.getInitializedProviders() ?? []);
+  }
+
+  /**
+   * A caller can name a parameter this setup hides: a saved prompt, or a schema
+   * read before a key was removed. Say where it does work, or that nothing here
+   * offers it, so the agent stops retrying and can tell the user.
+   */
+  private describeUnavailableFeatures(params: GenerateImageParams): string[] {
+    const models = this.getAvailableCapabilities();
+    const describe = (label: string, supported: ImageModelCapability[]) => supported.length > 0
+      ? `${label} is available on ${describeModelsByProvider(supported)}`
+      : `${label} is not available with the configured providers`;
+    return [
+      ...(params.outputFormat ? [describe(`${params.outputFormat} output`, models.filter(model => model.features.svgAndGif))] : []),
+      ...(params.markupImage ? [describe('markupImage', models.filter(model => model.features.markup))] : [])
+    ];
+  }
+
   /**
    * Resolve provider and model defaults from user settings.
    * Priority: explicit param > user settings > first available provider/model
@@ -189,19 +363,19 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
   private resolveDefaults(
     paramProvider?: string,
     paramModel?: string
-  ): { provider: 'google' | 'openrouter'; model: string } {
+  ): { provider: 'google' | 'openrouter' | 'openai'; model: string; retiredModel?: RetiredModel } {
     // User settings defaults
     const settingsProvider = this.llmSettings?.defaultImageModel?.provider;
     const settingsModel = this.llmSettings?.defaultImageModel?.model;
 
     // Resolve provider: param > settings > first available > 'google'
-    let provider: 'google' | 'openrouter' = (paramProvider as 'google' | 'openrouter') || settingsProvider || 'google';
+    let provider: 'google' | 'openrouter' | 'openai' = (paramProvider as 'google' | 'openrouter' | 'openai') || settingsProvider || 'google';
 
     // If chosen provider is not available, try the other one
     if (this.imageService) {
       const initializedProviders = this.imageService.getInitializedProviders();
       if (initializedProviders.length > 0 && !initializedProviders.includes(provider)) {
-        const available = initializedProviders.find(p => p === 'google' || p === 'openrouter');
+        const available = initializedProviders.find(p => p === 'google' || p === 'openrouter' || p === 'openai');
         if (available) {
           provider = available;
         }
@@ -220,7 +394,14 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
       }
     }
     if (!model) {
-      model = 'gemini-2.5-flash-image';
+      model = DEFAULT_IMAGE_MODEL;
+    }
+
+    // A saved prompt, conversation or agent may still name a retired id; run
+    // the provider's documented successor instead of failing validation.
+    const retiredModel = getRetiredImageModel(provider, model);
+    if (retiredModel) {
+      return { provider, model: retiredModel.replacement, retiredModel };
     }
 
     return { provider, model };
@@ -234,7 +415,7 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
     if (this.imageService) {
       // Collect unique model IDs across all initialized adapters
       const modelIds = new Set<string>();
-      const providers: Array<'google' | 'openrouter'> = ['google', 'openrouter'];
+      const providers: Array<'google' | 'openrouter' | 'openai'> = ['google', 'openrouter', 'openai'];
       for (const provider of providers) {
         const models = this.imageService.getSupportedModelIds(provider);
         for (const id of models) {
@@ -247,7 +428,7 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
     }
 
     // Minimal fallback — only the most common default model
-    return ['gemini-2.5-flash-image'];
+    return [DEFAULT_IMAGE_MODEL];
   }
 
   /**
@@ -256,12 +437,12 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
   private getAvailableProviderNames(): string[] {
     if (this.imageService) {
       const providers = this.imageService.getInitializedProviders()
-        .filter(p => p === 'google' || p === 'openrouter');
+        .filter(p => p === 'google' || p === 'openrouter' || p === 'openai');
       if (providers.length > 0) {
         return providers;
       }
     }
-    return ['google', 'openrouter'];
+    return ['google', 'openrouter', 'openai'];
   }
 
   /**
@@ -272,55 +453,38 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
     const providerEnum = this.getAvailableProviderNames();
     const defaults = this.resolveDefaults();
 
+    const models = this.getAvailableCapabilities();
+
+    const properties: Record<string, unknown> = {
+      prompt: {
+        type: 'string',
+        description: 'Text prompt describing the image to generate',
+        minLength: 1,
+        maxLength: 32000
+      },
+      provider: {
+        type: 'string',
+        enum: providerEnum,
+        default: defaults.provider,
+        description: `AI provider (default: ${defaults.provider}). Available: ${providerEnum.join(', ')}`
+      },
+      model: {
+        type: 'string',
+        enum: modelEnum,
+        default: defaults.model,
+        description: `Image generation model (default: ${defaults.model}). Available: ${describeModelsByProvider(models) || modelEnum.join(', ')}`
+      },
+      ...buildImageCapabilityProperties(models),
+      savePath: {
+        type: 'string',
+        description: 'Vault-relative path for the image. Extension may change based on API response format.',
+        pattern: buildImageSavePathPattern(models)
+      }
+    };
+
     const toolSchema = {
       type: 'object',
-      properties: {
-        prompt: {
-          type: 'string',
-          description: 'Text prompt describing the image to generate',
-          minLength: 1,
-          maxLength: 32000
-        },
-        provider: {
-          type: 'string',
-          enum: providerEnum,
-          default: defaults.provider,
-          description: `AI provider (default: ${defaults.provider}). Available: ${providerEnum.join(', ')}`
-        },
-        model: {
-          type: 'string',
-          enum: modelEnum,
-          default: defaults.model,
-          description: `Image generation model (default: ${defaults.model}). Available: ${modelEnum.join(', ')}`
-        },
-        aspectRatio: {
-          type: 'string',
-          enum: ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:4', '4:1', '1:8', '8:1'],
-          description: 'Aspect ratio for the generated image'
-        },
-        numberOfImages: {
-          type: 'number',
-          minimum: 1,
-          maximum: 4,
-          description: 'Number of images to generate (1-4)'
-        },
-        imageSize: {
-          type: 'string',
-          enum: ['512px', '1K', '2K', '4K'],
-          description: 'Image resolution. 512px only for gemini-3.1-flash-image-preview. 4K available for gemini-3-pro-image-preview and gemini-3.1-flash-image-preview'
-        },
-        referenceImages: {
-          type: 'array',
-          items: { type: 'string' },
-          maxItems: 14,
-          description: 'Reference images for style/composition. Max 3 for 2.5-flash, max 14 for 3-pro'
-        },
-        savePath: {
-          type: 'string',
-          description: 'Vault-relative path for the image. Extension may change based on API response format.',
-          pattern: '^[^/].*\\.(png|jpg|jpeg|webp)$'
-        }
-      },
+      properties,
       required: ['prompt', 'savePath']
     };
 
@@ -343,7 +507,8 @@ export class GenerateImageTool extends BaseTool<GenerateImageParams, GenerateIma
         data: {
           type: 'object',
           properties: {
-            imagePath: { type: 'string', description: 'Path where image was saved' }
+            imagePath: { type: 'string', description: 'Path where image was saved' },
+            note: { type: 'string', description: 'Set when the requested model was retired and its successor was used, or a parameter had no effect on this model' }
           }
         },
         error: { type: 'string' }

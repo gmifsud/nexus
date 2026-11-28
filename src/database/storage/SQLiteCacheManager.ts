@@ -36,7 +36,7 @@ import {
 import { SQLiteTransactionCoordinator } from './SQLiteTransactionCoordinator';
 import { SQLiteSyncStateStore } from './SQLiteSyncStateStore';
 import { SQLitePersistenceService } from './SQLitePersistenceService';
-import { SQLiteMaintenanceService, SQLiteMaintenanceStatistics } from './SQLiteMaintenanceService';
+import { SQLiteMaintenanceService, SQLiteMaintenanceStatistics, SQLiteObjectPageUsage } from './SQLiteMaintenanceService';
 import type { CacheBlobStore } from './CacheBlobStore';
 import { createCacheBlobStore, computeIdbKey } from './CacheBlobStoreFactory';
 import { resolveActivePluginFolderName } from './PluginStoragePathResolver';
@@ -49,7 +49,7 @@ import type { Plugin } from 'obsidian';
 
 export interface SQLiteCacheManagerOptions {
   app: App;
-  dbPath: string;  // e.g., '.nexus/cache.db' (used by VaultAdapter backend on mobile)
+  dbPath: string;  // plugin-scoped cache path used by VaultAdapter backend on mobile
   wasmPath?: string;
   autoSaveInterval?: number;  // ms between auto-saves (default: 30000)
   /**
@@ -70,6 +70,32 @@ export interface QueryResult<T> {
   items: T[];
   totalCount?: number;
 }
+
+/**
+ * Whether a failed save ran out of memory rather than failing for a reason a
+ * retry cannot fix.
+ *
+ * Two shapes reach the save path. A JS-side copy of the export that cannot be
+ * allocated is a RangeError. The export itself running out of WASM heap is an
+ * SQLite3Error from sqlite3_js_db_export, and that one carries SQLITE_NOMEM
+ * only in its message: the export passes the code as a string, so resultCode
+ * is the generic SQLITE_ERROR. The numeric code is checked too, for a build
+ * that reports it properly.
+ */
+export function isAllocationFailure(error: unknown): boolean {
+  if (error instanceof RangeError) {
+    return /array buffer allocation failed/i.test(error.message);
+  }
+  if (typeof error !== 'object' || error === null) {
+    return false;
+  }
+  const { message, resultCode } = error as { message?: unknown; resultCode?: unknown };
+  return resultCode === SQLITE_NOMEM_CODE
+    || (typeof message === 'string' && /\bSQLITE_NOMEM\b/.test(message));
+}
+
+/** SQLITE_NOMEM, from sqlite3.h. */
+const SQLITE_NOMEM_CODE = 7;
 
 /**
  * Database adapter that wraps raw WASM SQLite database to provide
@@ -103,6 +129,8 @@ class DatabaseAdapter {
  * - Transaction support
  */
 export class SQLiteCacheManager implements IStorageBackend, ISQLiteCacheManager {
+  private static readonly ALLOCATION_RETRY_BASE_MS = 2 * 60 * 1000;
+  private static readonly ALLOCATION_RETRY_MAX_MS = 30 * 60 * 1000;
   private app: App;
   private dbPath: string;  // Relative path within vault
   private wasmPath?: string;
@@ -112,13 +140,51 @@ export class SQLiteCacheManager implements IStorageBackend, ISQLiteCacheManager 
   private isInitialized = false;
   private searchService: SQLiteSearchService;
   private hasUnsavedData = false;
+  /**
+   * Monotonic count of writes applied to this handle.
+   *
+   * A boolean dirty flag cannot tell "dirty because of the writes the running
+   * save is writing" from "dirty because of a write that landed after that
+   * save took its snapshot", because it is already true in both cases.
+   * Clearing it after the write therefore marks rows clean that are in no
+   * snapshot anywhere, and they are dropped at close() with nothing logged.
+   * That is section 6a of docs/plans/sqlite-cache-persistence-plan.md. A save
+   * captures this number before its export and clears the flag afterwards only
+   * if it has not moved.
+   */
+  private writeGeneration = 0;
+  /** The save that is currently exporting or writing, if there is one. */
+  private saveInFlight: Promise<void> | null = null;
+  private closeInFlight: Promise<void> | null = null;
+  /** The write generation the in-flight save captured before its export. */
+  private inFlightGeneration = 0;
+  /** The one coalesced save scheduled to follow the in-flight one, if any. */
+  private pendingSave: Promise<void> | null = null;
+  /** Set by stopAutoSave() and close() to cancel a scheduled follow-up. */
+  private followUpCancelled = false;
+  /**
+   * How big the cache is, in bytes, as far as anything here knows: the size of
+   * the blob loaded at startup, then the byte count of the last successful
+   * save. Both numbers are already in hand, so reading this costs nothing,
+   * which is the point. The save cadence in CacheSavePolicy is driven off it,
+   * and a cadence on a hot path may not run a query to find its own inputs.
+   */
+  private lastSavedBytes: number | null = null;
   private autoSaveInterval: number;
   private autoSaveTimer: number | null = null;
+  private allocationFailureCount = 0;
+  private nextAutoSaveAttemptAt = 0;
   private readonly transactionCoordinator: SQLiteTransactionCoordinator;
   private readonly syncStateStore: SQLiteSyncStateStore;
   private readonly persistenceService: SQLitePersistenceService;
   private readonly blobStore: CacheBlobStore;
   private maintenanceService?: SQLiteMaintenanceService;
+  /**
+   * Set when a schema migration ran that cannot fix existing rows in place.
+   * Consumed once by the adapter's startup path, because `initialize()` is
+   * re-entered by rebuildCache() and a stale flag would rebuild twice.
+   */
+  private pendingSchemaRebuild = false;
 
   constructor(options: SQLiteCacheManagerOptions) {
     this.app = options.app;
@@ -258,6 +324,13 @@ export class SQLiteCacheManager implements IStorageBackend, ISQLiteCacheManager 
       return;
     }
 
+    // A previous close() latched this to stop a follow-up writing after the
+    // handle went away. Rebuild Cache reopens the same instance, so clear it
+    // or the reopened handle would never run a coalesced save again.
+    this.followUpCancelled = false;
+    this.allocationFailureCount = 0;
+    this.nextAutoSaveAttemptAt = 0;
+
     try {
       // Load WASM binary using Obsidian's vault adapter
       // The WASM file is copied to the plugin directory by esbuild
@@ -309,31 +382,31 @@ export class SQLiteCacheManager implements IStorageBackend, ISQLiteCacheManager 
       // vault.adapter file path (mobile) without leaking which backend is in
       // use into the cache manager.
       const meta = await this.blobStore.getMetadata();
-      const dbExists = meta !== null && meta.size > 0;
-
-      if (dbExists) {
-        // Load existing database from blob store
-        await this.loadFromFile();
-      } else {
-        const sqlite3 = this.getSqlite3OrThrow();
-        const db = this.persistenceService.createFreshDatabase(sqlite3, SCHEMA_SQL);
-        this.db = db;
-        await this.saveToFile();
-      }
+      const sqlite3 = this.getSqlite3OrThrow();
+      const { db, fresh } = meta && meta.size > 0
+        ? await this.persistenceService.loadDatabase(sqlite3, SCHEMA_SQL)
+        : { db: this.persistenceService.createFreshDatabase(sqlite3, SCHEMA_SQL), fresh: true };
+      this.db = db;
+      this.lastSavedBytes = fresh ? null : meta?.size ?? null;
+      this.hasUnsavedData = false;
 
       // Run schema migrations for existing databases
       // Wrap raw database in adapter to provide exec() and run() methods
-      const dbAdapter = new DatabaseAdapter(this.bridge, this.getDbOrThrow());
+      const dbAdapter = new DatabaseAdapter(this.bridge, db);
       const migrator = new SchemaMigrator(dbAdapter);
       const migrationResult = await migrator.migrate();
-      if (migrationResult.applied > 0) {
-        await this.saveToFile(); // Save after migrations
+      if (fresh || migrationResult.applied > 0) {
+        await this.saveDuringInitialize(fresh ? 'creating it' : 'applying schema migrations');
       }
+      // Hand the signal to the caller rather than dropping it: the result object
+      // used to die in this scope, so `needsRebuild` could never mean anything.
+      this.pendingSchemaRebuild = migrationResult.needsRebuild;
 
       // Start auto-save timer
       if (this.autoSaveInterval > 0) {
         this.autoSaveTimer = window.setInterval(() => {
-          if (this.hasUnsavedData) {
+          if (this.hasUnsavedData && !this.saveInFlight && !this.pendingSave &&
+              Date.now() >= this.nextAutoSaveAttemptAt) {
             this.saveToFile().catch(err => {
               console.error('[SQLiteCacheManager] Auto-save failed:', err);
             });
@@ -349,65 +422,184 @@ export class SQLiteCacheManager implements IStorageBackend, ISQLiteCacheManager 
   }
 
   /**
-   * Load database from file using sqlite3_deserialize
-   * Includes corruption detection and auto-recovery
+   * Persist a change initialize() itself made, without letting the save decide
+   * whether the cache opens.
+   *
+   * The database is already open and correct in memory at this point; only
+   * writing it out can fail, and the usual reason is that exporting the whole
+   * database does not fit in the WASM heap (SQLITE_NOMEM). Rethrowing used to
+   * fail initialize(), which left the storage adapter failed for the session,
+   * every restart repeating the same export. Instead the change is recorded as
+   * unsaved, so auto-save and close() retry it, and an allocation failure arms
+   * the same back-off a failed auto-save does.
+   *
+   * The migrator writes through the raw handle, so nothing else marks those
+   * writes dirty; without markDirty() a swallowed failure would never be retried.
    */
-  private async loadFromFile(): Promise<void> {
-    const sqlite3 = this.getSqlite3OrThrow();
-    this.db = await this.persistenceService.loadDatabase(sqlite3, SCHEMA_SQL);
-    this.hasUnsavedData = false;
+  private async saveDuringInitialize(step: string): Promise<void> {
+    this.markDirty();
+    try {
+      await this.saveToFile();
+    } catch (error) {
+      console.error(
+        `[SQLiteCacheManager] Could not save the cache after ${step}; `
+        + 'continuing with the changes unsaved, auto-save will retry:',
+        error
+      );
+    }
   }
 
   /**
-   * Recreate database after corruption detected
-   * Deletes corrupt file and creates fresh database
+   * Whether the schema migration that just ran needs the cache replayed from
+   * JSONL, clearing the flag as it reports it. Consume-once so the second
+   * `initialize()` that rebuildCache() performs does not rebuild again.
    */
-  private async recreateCorruptedDatabase(): Promise<void> {
-    const sqlite3 = this.getSqlite3OrThrow();
-    if (this.db) {
-      try {
-        this.bridge.close(this.db);
-      } catch {
-        void 0;
+  consumeSchemaRebuildRequest(): boolean {
+    const pending = this.pendingSchemaRebuild;
+    this.pendingSchemaRebuild = false;
+    return pending;
+  }
+
+  /**
+   * Save the database to the blob store, with at most one export alive.
+   *
+   * Every export allocates one contiguous buffer the full size of the database
+   * and the backing store copies it again, so two overlapping saves are two of
+   * those at once. Before this guard existed the 30 s autosave timer started
+   * exactly that on every queue-driven save, because the dirty flag stays true
+   * until a save finishes and so the timer never skipped.
+   *
+   * Three outcomes, and no fourth:
+   * - nothing in flight: export now;
+   * - in flight and nothing written since its export: join it, because that
+   *   export already holds everything this caller wants persisted;
+   * - in flight and something written since: one follow-up, shared by however
+   *   many callers ask for it.
+   */
+  private saveToFile(): Promise<void> {
+    if (this.closeInFlight) {
+      return Promise.reject(new Error('Database is closing'));
+    }
+    if (this.saveInFlight) {
+      if (this.writeGeneration === this.inFlightGeneration) {
+        return this.saveInFlight;
       }
-      this.db = null;
+      return this.scheduleFollowUpSave();
+    }
+    return this.startSave();
+  }
+
+  /**
+   * Export and write, holding the lock for the whole round trip.
+   */
+  private startSave(): Promise<void> {
+    // Captured BEFORE saveDatabase is called, not inside it: that method
+    // exports the database as the first thing it does, so every write after
+    // this line is newer than the bytes about to be written.
+    const generation = this.writeGeneration;
+    this.inFlightGeneration = generation;
+
+    const save = async (): Promise<void> => {
+      const db = this.getDbOrThrow();
+      const sqlite3 = this.getSqlite3OrThrow();
+      try {
+        await this.persistenceService.saveDatabase(sqlite3, db);
+      } catch (error) {
+        if (isAllocationFailure(error)) {
+          this.allocationFailureCount++;
+          const exponent = Math.min(this.allocationFailureCount - 1, 20);
+          const delay = Math.min(
+            SQLiteCacheManager.ALLOCATION_RETRY_BASE_MS * 2 ** exponent,
+            SQLiteCacheManager.ALLOCATION_RETRY_MAX_MS
+          );
+          this.nextAutoSaveAttemptAt = Date.now() + delay;
+        }
+        throw error;
+      }
+      this.allocationFailureCount = 0;
+      this.nextAutoSaveAttemptAt = 0;
+      this.lastSavedBytes = this.persistenceService.getLastSavedBytes() ?? this.lastSavedBytes;
+      // Only the writes this snapshot contains are clean. Anything that landed
+      // during the write bumped the counter and stays dirty, so the autosave
+      // timer and close() still see work outstanding.
+      if (this.writeGeneration === generation) {
+        this.hasUnsavedData = false;
+      }
+    };
+
+    const inFlight = save().finally(() => {
+      if (this.saveInFlight === inFlight) {
+        this.saveInFlight = null;
+      }
+    });
+    this.saveInFlight = inFlight;
+    return inFlight;
+  }
+
+  /**
+   * Schedule exactly one save to run after the in-flight one.
+   *
+   * Every caller that asks while a save is running gets this same promise, so
+   * however many ask, one follow-up export happens and never two at once.
+   *
+   * The follow-up re-checks before exporting, and does nothing when
+   * stopAutoSave() or close() cancelled it. That check is what keeps a
+   * coalesced save from resurrecting a blob that Rebuild Cache has just
+   * removed: StorageMaintenanceService.rebuildCache calls stopAutoSave(), then
+   * close(), then blobStore.remove(), and a follow-up landing after the remove
+   * would write the old database straight back.
+   */
+  private scheduleFollowUpSave(): Promise<void> {
+    if (this.pendingSave) {
+      return this.pendingSave;
     }
 
-    this.db = await this.persistenceService.recreateCorruptedDatabase(sqlite3, SCHEMA_SQL);
-    this.hasUnsavedData = false;
+    const precedingSave = this.saveInFlight;
+    this.followUpCancelled = false;
+
+    const pending = (async (): Promise<void> => {
+      // Wait for the running export to be done with, whatever its outcome: its
+      // failure belongs to the caller that asked for it, not to this one.
+      await precedingSave?.then(() => undefined, () => undefined);
+      this.pendingSave = null;
+      if (this.followUpCancelled || this.db === null || !this.hasUnsavedData) {
+        return;
+      }
+      await this.saveToFile();
+    })();
+
+    this.pendingSave = pending;
+    return pending;
   }
 
-  /**
-   * Save database to file using sqlite3_js_db_export
-   */
-  private async saveToFile(): Promise<void> {
-    const db = this.getDbOrThrow();
-    const sqlite3 = this.getSqlite3OrThrow();
-    await this.persistenceService.saveDatabase(sqlite3, db);
-    this.hasUnsavedData = false;
+  /** Close the cache, saving pending changes unless a rebuild will discard it. */
+  close({ discardUnsavedChanges = false }: { discardUnsavedChanges?: boolean } = {}): Promise<void> {
+    this.closeInFlight ??= this.closeDatabase(discardUnsavedChanges).finally(() => {
+      this.closeInFlight = null;
+    });
+    return this.closeInFlight;
   }
 
-  /**
-   * Close the database and save to file
-   */
-  async close(): Promise<void> {
+  private async closeDatabase(discardUnsavedChanges: boolean): Promise<void> {
+    this.stopAutoSave();
     try {
-      // Stop auto-save timer
-      if (this.autoSaveTimer) {
-        window.clearInterval(this.autoSaveTimer);
-        this.autoSaveTimer = null;
+      try {
+        // Drain any existing blob write before closing. Rebuild Cache deletes
+        // the snapshot after this, and a late write could bring it back.
+        await this.saveInFlight?.catch(() => undefined);
+        await this.pendingSave?.catch(() => undefined);
+        if (this.db && this.hasUnsavedData && !discardUnsavedChanges) {
+          await this.startSave();
+        }
+      } finally {
+        if (this.db) {
+          this.bridge.close(this.db);
+          this.db = null;
+        }
+        this.sqlite3 = null;
+        this.isInitialized = false;
+        this.hasUnsavedData = false;
       }
-
-      // Final save
-      if (this.hasUnsavedData) {
-        await this.saveToFile();
-      }
-
-      if (this.db) {
-        this.bridge.close(this.db);
-        this.db = null;
-      }
-      this.isInitialized = false;
     } catch (error) {
       console.error('[SQLiteCacheManager] Error closing database:', error);
       throw error;
@@ -423,7 +615,7 @@ export class SQLiteCacheManager implements IStorageBackend, ISQLiteCacheManager 
 
     try {
       this.bridge.exec(this.db, sql);
-      this.hasUnsavedData = true;
+      this.markDirty();
       return Promise.resolve();
     } catch (error) {
       console.error('[SQLiteCacheManager] Exec failed:', error);
@@ -467,7 +659,7 @@ export class SQLiteCacheManager implements IStorageBackend, ISQLiteCacheManager 
       const sqlite3 = this.getSqlite3OrThrow();
       const { changes, lastInsertRowid } = this.bridge.run(db, sqlite3, sql, params);
 
-      this.hasUnsavedData = true;
+      this.markDirty();
       return Promise.resolve({ changes, lastInsertRowid });
     } catch (error) {
       console.error('[SQLiteCacheManager] Run failed:', error, { sql, params });
@@ -488,7 +680,7 @@ export class SQLiteCacheManager implements IStorageBackend, ISQLiteCacheManager 
    */
   commit(): Promise<void> {
     this.bridge.exec(this.getDbOrThrow(), 'COMMIT');
-    this.hasUnsavedData = true;
+    this.markDirty();
     return Promise.resolve();
   }
 
@@ -502,7 +694,9 @@ export class SQLiteCacheManager implements IStorageBackend, ISQLiteCacheManager 
 
   /**
    * Execute a function within a transaction
-   * Handles concurrent access via lock and nested transactions via depth tracking
+   * Serializes concurrent access through SQLiteTransactionCoordinator.
+   * Nested calls are not supported; callers should keep one transaction boundary
+   * around the complete operation instead of opening a transaction from inside one.
    */
   async transaction<T>(fn: () => Promise<T>): Promise<T> {
     return this.transactionCoordinator.run(
@@ -593,13 +787,34 @@ export class SQLiteCacheManager implements IStorageBackend, ISQLiteCacheManager 
     await this.getMaintenanceService().clearAllData();
   }
 
+  /**
+   * Delete all embedding vectors (notes, traces, conversations) and save.
+   * Used by "Delete index" while semantic search is turned off.
+   */
+  /**
+   * Delete the embedding vectors, then VACUUM so the saved cache actually
+   * shrinks: dropped tables only move their pages to SQLite's freelist, and
+   * the exported blob would otherwise keep them.
+   */
+  async clearEmbeddingIndex(): Promise<void> {
+    await this.getMaintenanceService().clearEmbeddingIndex();
+    try {
+      await this.vacuum();
+    } catch (error) {
+      // The vectors are gone either way; only the space stays allocated.
+      console.warn('[SQLiteCacheManager] Could not compact the cache after deleting the index:', error);
+    }
+    await this.save();
+  }
+
   async rebuildFTSIndexes(): Promise<void> {
     await this.getMaintenanceService().rebuildFTSIndexes();
   }
 
+  /** VACUUM cannot run inside a transaction, so it waits for any open one to finish. */
   async vacuum(): Promise<void> {
-    await this.getMaintenanceService().vacuum();
-    this.hasUnsavedData = true;
+    await this.transactionCoordinator.exclusive(() => this.getMaintenanceService().vacuum());
+    this.markDirty();
   }
 
   // ==================== Full-text search ====================
@@ -642,6 +857,17 @@ export class SQLiteCacheManager implements IStorageBackend, ISQLiteCacheManager 
     return this.getMaintenanceService().getStatistics();
   }
 
+  /**
+   * Per-table byte breakdown of the persisted database, from `dbstat`.
+   *
+   * On-demand only: it walks every page, so it is not part of getStatistics()
+   * and does not belong on any startup or save path. Returns null when dbstat
+   * is not available. See SQLiteMaintenanceService.getObjectPageUsage.
+   */
+  async getObjectPageUsage(): Promise<SQLiteObjectPageUsage[] | null> {
+    return this.getMaintenanceService().getObjectPageUsage();
+  }
+
   // ==================== Utilities ====================
 
   /**
@@ -674,6 +900,22 @@ export class SQLiteCacheManager implements IStorageBackend, ISQLiteCacheManager 
       window.clearInterval(this.autoSaveTimer);
       this.autoSaveTimer = null;
     }
+    // Stopping the timer is not enough on its own: a coalesced follow-up is
+    // already scheduled independently of it, and it would export after the
+    // caller believes writes have stopped.
+    this.followUpCancelled = true;
+  }
+
+  /**
+   * Record that the database changed: set the flag and move the generation on.
+   *
+   * Both, always. The flag answers "is there anything to save" and the
+   * generation answers "is what the running save exported still current", and
+   * a save clears the flag only when the answer to the second is yes.
+   */
+  private markDirty(): void {
+    this.hasUnsavedData = true;
+    this.writeGeneration++;
   }
 
   /**
@@ -681,6 +923,20 @@ export class SQLiteCacheManager implements IStorageBackend, ISQLiteCacheManager 
    */
   hasUnsavedChanges(): boolean {
     return this.hasUnsavedData;
+  }
+
+  /**
+   * Bytes written by the most recent successful save, or the size of the blob
+   * that was loaded at startup, or null when neither has happened yet.
+   *
+   * Free to call: both figures are recorded as they go past, so this is a
+   * field read with no query, no pragma and no blob store round trip. That is
+   * what makes it usable from the indexers' per-item loop, where
+   * getStatistics() would not be and getObjectPageUsage() emphatically would
+   * not be, since the latter walks every page.
+   */
+  getLastSavedBytes(): number | null {
+    return this.lastSavedBytes;
   }
 
   // ==================== IStorageBackend interface methods ====================

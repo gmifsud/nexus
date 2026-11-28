@@ -32,7 +32,7 @@ function makeRequest(
     mimeType: 'audio/mpeg',
     fileName: 'test.mp3',
     provider: 'assemblyai',
-    model: 'universal-3-pro',
+    model: 'universal-3-5-pro',
     ...overrides
   };
 }
@@ -95,7 +95,7 @@ describe('AssemblyAITranscriptionAdapter', () => {
 
       await expect(
         adapter.transcribeChunk(makeChunk(), makeRequest())
-      ).rejects.toThrow('AssemblyAI upload failed: HTTP 500');
+      ).rejects.toThrow('AssemblyAI had a server error');
     });
 
     it('throws when upload does not return upload_url', async () => {
@@ -116,7 +116,21 @@ describe('AssemblyAITranscriptionAdapter', () => {
 
       const submitBody = JSON.parse(capturedRequests[1].body as string);
       expect(submitBody.audio_url).toBe('https://cdn.assemblyai.com/upload/abc123');
-      expect(submitBody.speech_models).toEqual(['universal-3-pro']);
+      expect(submitBody.speech_models).toEqual(['universal-3-5-pro']);
+    });
+
+    it('sends STT 3.7 with clean transcripts, prompts, and diarization', async () => {
+      setupHappyPath({ text: 'Hello', words: [] });
+      await adapter.transcribeChunk(makeChunk(), makeRequest({
+        model: 'assemblyai-stt-3-7', prompt: 'Names: Nexus', requestSpeakerLabels: true
+      }));
+
+      expect(JSON.parse(capturedRequests[1].body as string)).toEqual(expect.objectContaining({
+        speech_models: ['assemblyai-stt-3-7'],
+        disfluencies: false,
+        speaker_labels: true,
+        prompt: 'Names: Nexus'
+      }));
     });
 
     it('sends prompt when provided', async () => {
@@ -170,7 +184,7 @@ describe('AssemblyAITranscriptionAdapter', () => {
 
       await expect(
         adapter.transcribeChunk(makeChunk(), makeRequest())
-      ).rejects.toThrow('AssemblyAI transcript submit failed: HTTP 400');
+      ).rejects.toThrow('AssemblyAI rejected the request');
     });
   });
 
@@ -229,7 +243,7 @@ describe('AssemblyAITranscriptionAdapter', () => {
 
       await expect(
         adapter.transcribeChunk(makeChunk(), makeRequest())
-      ).rejects.toThrow('AssemblyAI transcript poll failed: HTTP 503');
+      ).rejects.toThrow('AssemblyAI is overloaded');
     });
   });
 

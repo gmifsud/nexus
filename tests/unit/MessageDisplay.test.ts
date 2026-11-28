@@ -78,6 +78,8 @@ jest.mock('../../src/ui/chat/components/MessageBubble', () => {
   return {
     MessageBubble: jest.fn().mockImplementation((message: MessageLike) => ({
       message,
+      load: jest.fn(),
+      updateReasoning: jest.fn(() => false),
       cleanup: mockCleanup,
       getElement: mockGetElement,
       updateWithNewMessage: mockUpdateWithNewMessage,
@@ -439,6 +441,186 @@ describe('MessageDisplay', () => {
       display.showCompactionDivider(5);
 
       expect(messagesContainer.insertBefore).toHaveBeenCalled();
+    });
+  });
+
+  // ==========================================================================
+  // Auto-scroll: follow streaming output without fighting the reader
+  // ==========================================================================
+
+  describe('followNewOutput', () => {
+    let scrollHandler: (event: Event) => void;
+    let stickyDisplay: MessageDisplay;
+    let frames: Array<() => void>;
+
+    function scrollTo(distanceFromBottom: number): void {
+      messagesContainer.scrollHeight = 1000;
+      (messagesContainer as unknown as { clientHeight: number }).clientHeight = 400;
+      messagesContainer.scrollTop = 1000 - 400 - distanceFromBottom;
+      scrollHandler({ target: messagesContainer } as unknown as Event);
+    }
+
+    function flushFrames(): void {
+      const queued = frames.splice(0, frames.length);
+      queued.forEach(callback => callback());
+    }
+
+    beforeEach(() => {
+      frames = [];
+      // MessageDisplay coalesces onto window.requestAnimationFrame; drive it by hand
+      const win = (globalThis as unknown as { window: Record<string, unknown> }).window;
+      win.requestAnimationFrame = jest.fn((callback: () => void) => {
+        frames.push(callback);
+        return frames.length;
+      });
+      win.cancelAnimationFrame = jest.fn();
+
+      const component = {
+        registerDomEvent: jest.fn((_el: unknown, _type: string, handler: (event: Event) => void) => {
+          scrollHandler = handler;
+        })
+      };
+
+      stickyDisplay = new MessageDisplay(
+        container,
+        mockApp,
+        mockBranchManager,
+        undefined,
+        undefined,
+        undefined,
+        component as never
+      );
+      messagesContainer.scrollTop = 0;
+    });
+
+    it('pins the transcript to the newest output while the reader is at the bottom', () => {
+      scrollTo(0);
+
+      stickyDisplay.followNewOutput();
+      flushFrames();
+
+      expect(messagesContainer.scrollTop).toBe(messagesContainer.scrollHeight);
+    });
+
+    it('stops chasing the output once the reader scrolls up to read', () => {
+      scrollTo(500);
+      const parked = messagesContainer.scrollTop;
+
+      stickyDisplay.followNewOutput();
+      flushFrames();
+
+      expect(messagesContainer.scrollTop).toBe(parked);
+    });
+
+    it('resumes following when the reader returns to the bottom', () => {
+      scrollTo(500);
+      stickyDisplay.followNewOutput();
+      flushFrames();
+
+      scrollTo(0);
+      stickyDisplay.followNewOutput();
+      flushFrames();
+
+      expect(messagesContainer.scrollTop).toBe(messagesContainer.scrollHeight);
+    });
+
+    it('coalesces a burst of tokens onto a single frame', () => {
+      scrollTo(0);
+
+      stickyDisplay.followNewOutput();
+      stickyDisplay.followNewOutput();
+      stickyDisplay.followNewOutput();
+
+      expect(frames).toHaveLength(1);
+    });
+
+    it('keeps following when a nested thinking block scrolls', () => {
+      scrollTo(0);
+      const thinkingContent = createDeepMockElement('div');
+      thinkingContent.scrollHeight = 800;
+      thinkingContent.scrollTop = 0;
+      (thinkingContent as unknown as { clientHeight: number }).clientHeight = 100;
+
+      // A capture listener on the display also sees a scroll inside <details>.
+      scrollHandler({ target: thinkingContent } as unknown as Event);
+      stickyDisplay.followNewOutput();
+      flushFrames();
+
+      expect(messagesContainer.scrollTop).toBe(messagesContainer.scrollHeight);
+    });
+
+    it('keeps following when output grows before the next scroll frame', () => {
+      scrollTo(0);
+      // Rendering a large reasoning chunk changes scrollHeight without any
+      // reader movement. A subsequent scroll event must not disable follow.
+      messagesContainer.scrollHeight += 200;
+      scrollHandler({ target: messagesContainer } as unknown as Event);
+      stickyDisplay.followNewOutput();
+      flushFrames();
+
+      expect(messagesContainer.scrollTop).toBe(messagesContainer.scrollHeight);
+    });
+
+    it('keeps following when layout anchoring moves the transcript downward', () => {
+      scrollTo(0);
+      messagesContainer.scrollHeight = 1400;
+      // Browser scroll anchoring may advance scrollTop by less than the new
+      // content height; that is not an upward reader scroll.
+      messagesContainer.scrollTop = 650;
+      scrollHandler({ target: messagesContainer } as unknown as Event);
+      stickyDisplay.followNewOutput();
+      flushFrames();
+
+      expect(messagesContainer.scrollTop).toBe(messagesContainer.scrollHeight);
+    });
+
+    it('follows a late message resize after the streaming frame has finished', () => {
+      let notifyResize: (() => void) | undefined;
+      const observe = jest.fn();
+      const disconnect = jest.fn();
+      const resizeObserver = jest.fn().mockImplementation((callback: () => void) => {
+        notifyResize = callback;
+        return { observe, disconnect };
+      });
+      (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = resizeObserver;
+      try {
+        const lateDisplay = new MessageDisplay(
+          container,
+          mockApp,
+          mockBranchManager,
+          undefined,
+          undefined,
+          undefined,
+          { registerDomEvent: jest.fn() } as never
+        );
+        lateDisplay.setConversation(createConversation({
+          messages: [createAssistantMessage({ id: 'late' })]
+        }));
+        expect(observe).toHaveBeenCalled();
+
+        messagesContainer.scrollHeight = 1000;
+        messagesContainer.scrollTop = 600;
+        (messagesContainer as unknown as { clientHeight: number }).clientHeight = 400;
+        lateDisplay.followNewOutput();
+        flushFrames();
+
+        // Markdown/image rendering can finish after the earlier follow frame.
+        messagesContainer.scrollHeight = 1250;
+        notifyResize?.();
+        flushFrames();
+
+        expect(messagesContainer.scrollTop).toBe(messagesContainer.scrollHeight);
+        lateDisplay.setScrollPosition(100);
+        messagesContainer.scrollHeight = 1400;
+        notifyResize?.();
+        flushFrames();
+        expect(messagesContainer.scrollTop).toBe(100);
+
+        lateDisplay.cleanup();
+        expect(disconnect).toHaveBeenCalled();
+      } finally {
+        delete (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver;
+      }
     });
   });
 });

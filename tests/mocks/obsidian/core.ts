@@ -1,6 +1,7 @@
 /**
  * Core Obsidian API mocks: Editor, files, App, Vault, Workspace, Platform.
  */
+import { parse, stringify } from 'yaml';
 
 // EditorPosition type
 export interface EditorPosition {
@@ -189,6 +190,73 @@ export function normalizePath(path: string): string {
   return path.replace(/\\/g, '/').replace(/\/+/g, '/');
 }
 
+/**
+ * Mock of Obsidian's `htmlToMarkdown`.
+ *
+ * Obsidian's real converter is a full HTML parse; there is no DOM in this test
+ * environment to reproduce it. This stub only strips tags and collapses
+ * whitespace, which is enough to prove that callers pass the cleaned HTML
+ * through and trim the result — it proves nothing about conversion fidelity, so
+ * do not assert on markdown formatting here. Real conversion is exercised by
+ * `tests/manual/web-capture-bakeoff.md`.
+ */
+export function htmlToMarkdown(html: string | { innerHTML?: string }): string {
+  const source = typeof html === 'string' ? html : (html.innerHTML ?? '');
+  return source.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Mock of Obsidian's `prepareFuzzySearch`.
+ *
+ * Mirrors the two properties production code actually depends on:
+ *  - it matches a SUBSEQUENCE, so text sharing only scattered characters with
+ *    the query still matches, and
+ *  - the score is a small NEGATIVE number where closer to 0 is a better match.
+ *
+ * The magnitudes matter: real Obsidian returns single/low-double-digit
+ * penalties even for weak scattered hits, which is why `1 + score/100`
+ * compressed nearly every filename hit up near 0.95. Reproducing that scale
+ * is the point of this mock.
+ */
+export function prepareFuzzySearch(query: string): (text: string) => { score: number } | null {
+  const needle = query.toLowerCase().replace(/\s+/g, '');
+
+  return (text: string) => {
+    const haystack = text.toLowerCase();
+    if (needle.length === 0) {
+      return null;
+    }
+
+    let cursor = 0;
+    let breaks = 0;
+
+    for (const char of needle) {
+      const found = haystack.indexOf(char, cursor);
+      if (found === -1) {
+        return null;
+      }
+      if (found !== cursor) {
+        breaks++;
+      }
+      cursor = found + 1;
+    }
+
+    // The penalty is charged per DISCONTIGUITY and stays small, which is the
+    // property that made #309 possible: even a badly scattered match returns a
+    // single-digit penalty, so `1 + score/100` lands just under 1.0 rather than
+    // degrading in proportion to how poor the match is.
+    return { score: -Math.min(breaks, 8) };
+  };
+}
+
+export function parseYaml(yaml: string): unknown {
+  return parse(yaml);
+}
+
+export function stringifyYaml(obj: unknown): string {
+  return stringify(obj);
+}
+
 // Events / EventRef mocks
 export interface EventRef {
   name?: string;
@@ -226,7 +294,7 @@ export interface MarkdownFileInfo {
 
 // Helper to create mock DOM elements (used internally by components)
 export function createMockElement(tagName: string): HTMLElement {
-  return {
+  const el = {
     tagName: tagName.toUpperCase(),
     classList: {
       add: jest.fn(),
@@ -239,9 +307,12 @@ export function createMockElement(tagName: string): HTMLElement {
     hasClass: jest.fn(() => false),
     toggleClass: jest.fn(),
     setText: jest.fn(),
-    createEl: jest.fn((_tag: string, _opts?: { cls?: string; text?: string; attr?: Record<string, string> }) => createMockElement('div')),
-    createDiv: jest.fn((_cls?: string | Record<string, unknown>) => createMockElement('div')),
-    createSpan: jest.fn((_opts?: Record<string, unknown>) => createMockElement('span')),
+    createEl: jest.fn((tag: string, _opts?: { cls?: string; text?: string; attr?: Record<string, string> }) => createMockElement(typeof tag === 'string' ? tag : 'div')),
+    // Obsidian's createDiv/createSpan are createEl('div'/'span', opts). Delegate to
+    // createEl so tests asserting createEl(...) transparently capture these calls
+    // (the prefer-create-el lint rewrites createEl('div', o) → createDiv(o)).
+    createDiv: jest.fn(),
+    createSpan: jest.fn(),
     empty: jest.fn(),
     remove: jest.fn(),
     appendChild: jest.fn(),
@@ -263,4 +334,34 @@ export function createMockElement(tagName: string): HTMLElement {
     scrollHeight: 0,
     focus: jest.fn()
   } as unknown as HTMLElement;
+
+  // CSS custom properties are the sanctioned way production code parameterizes
+  // an animation (styles stay in styles.css), so the mock has to accept them.
+  // Defined non-enumerably: tests that assert "no inline styles were set" read
+  // Object.keys(el.style) and must still see an empty object.
+  Object.defineProperty(el.style, 'setProperty', {
+    enumerable: false,
+    value: jest.fn((name: string, value: string) => {
+      (el.style as unknown as Record<string, string>)[name] = value;
+    })
+  });
+  Object.defineProperty(el.style, 'removeProperty', {
+    enumerable: false,
+    value: jest.fn((name: string) => {
+      delete (el.style as unknown as Record<string, string>)[name];
+    })
+  });
+  Object.defineProperty(el.style, 'getPropertyValue', {
+    enumerable: false,
+    value: jest.fn((name: string) => (el.style as unknown as Record<string, string>)[name] ?? '')
+  });
+
+  const normalizeOpts = (o?: string | Record<string, unknown>) =>
+    typeof o === 'string' ? { cls: o } : o;
+  (el.createDiv as jest.Mock).mockImplementation((o?: string | Record<string, unknown>) =>
+    (el.createEl as jest.Mock)('div', normalizeOpts(o)));
+  (el.createSpan as jest.Mock).mockImplementation((o?: string | Record<string, unknown>) =>
+    (el.createEl as jest.Mock)('span', normalizeOpts(o)));
+
+  return el;
 }

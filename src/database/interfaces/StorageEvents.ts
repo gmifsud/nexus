@@ -20,6 +20,7 @@
  */
 
 import type { ConversationData } from '../../types/chat/ChatTypes';
+import type { StartToolOperationData } from '../../types/tools/ToolOperationTypes';
 
 // ============================================================================
 // Base Event Interface
@@ -156,10 +157,33 @@ export interface SessionUpdatedEvent extends BaseStorageEvent {
   data: Partial<{
     name: string;
     description: string;
+    startTime: number;
     endTime: number;
     isActive: boolean;
     workspaceId: string;
   }>;
+}
+
+/**
+ * Event: Session deleted
+ *
+ * The tombstone that makes a permanent session delete survive a cache rebuild.
+ *
+ * A session has no stream of its own — this event is appended to the parent
+ * workspace's stream, where it cancels out the `session_created`, `state_saved`
+ * and `trace_added` events replayed just before it. Without it, replay had
+ * nothing to apply and a deleted session came back on the next `rebuildCache()`.
+ *
+ * `WorkspaceEventApplier.applySessionDeleted` is the other half; both it and
+ * `SessionRepository.delete` purge through `sessionOwnership.purgeSessionRows`
+ * so the live delete and its replay cannot drift.
+ */
+export interface SessionDeletedEvent extends BaseStorageEvent {
+  type: 'session_deleted';
+  /** Parent workspace ID — identifies the stream this tombstone belongs to */
+  workspaceId: string;
+  /** Target session ID */
+  sessionId: string;
 }
 
 // ============================================================================
@@ -263,6 +287,44 @@ export interface TraceAddedEvent extends BaseStorageEvent {
 }
 
 // ============================================================================
+// Durable Tool Operation Receipt Events
+// ============================================================================
+
+export interface ToolOperationStartedEvent extends BaseStorageEvent {
+  type: 'tool_operation_started';
+  workspaceId: string;
+  data: StartToolOperationData;
+}
+
+export interface ToolOperationCompletedEvent extends BaseStorageEvent {
+  type: 'tool_operation_completed';
+  workspaceId: string;
+  operationId: string;
+  signature: string;
+  resultJson: string;
+  resultTruncated: boolean;
+  completedAt: number;
+}
+
+export interface ToolOperationFailedEvent extends BaseStorageEvent {
+  type: 'tool_operation_failed';
+  workspaceId: string;
+  operationId: string;
+  signature: string;
+  error: string;
+  completedAt: number;
+}
+
+export interface ToolOperationIndeterminateEvent extends BaseStorageEvent {
+  type: 'tool_operation_indeterminate';
+  workspaceId: string;
+  operationId: string;
+  signature: string;
+  error: string;
+  completedAt: number;
+}
+
+// ============================================================================
 // Conversation Events (OpenAI Format)
 // ============================================================================
 
@@ -341,8 +403,20 @@ export interface AlternativeMessageEvent {
   }>;
   /** Reasoning/thinking content for this alternative */
   reasoning?: string;
+  /** That reasoning split into the runs the model emitted */
+  reasoning_segments?: ReasoningSegmentEvent[];
   /** Message lifecycle state */
   state?: string;
+}
+
+/**
+ * One contiguous run of model reasoning as stored in JSONL, anchored to the
+ * length of message content that had been written when the run opened.
+ */
+export interface ReasoningSegmentEvent {
+  text: string;
+  contentOffset: number;
+  blockId?: string;
 }
 
 /**
@@ -379,8 +453,12 @@ export interface MessageEvent extends BaseStorageEvent {
     tool_call_id?: string;
     /** Message lifecycle state */
     state?: string;
+    /** Durable message identity and application metadata */
+    metadata?: Record<string, unknown>;
     /** Reasoning/thinking content (for extended thinking models) */
     reasoning?: string;
+    /** That reasoning split into the runs the model emitted, anchored to content offsets */
+    reasoning_segments?: ReasoningSegmentEvent[];
     /** Sequence number for ordering */
     sequenceNumber: number;
     /** Alternative responses for branching */
@@ -403,9 +481,11 @@ export interface MessageUpdatedEvent extends BaseStorageEvent {
   messageId: string;
   /** Partial update data (only changed fields) */
   data: Partial<{
+    metadata: Record<string, unknown> | null;
     content: string;
     state: string;
     reasoning: string;
+    reasoning_segments: ReasoningSegmentEvent[];
     tool_calls: Array<{
       id: string;
     type: string;
@@ -423,6 +503,26 @@ export interface MessageUpdatedEvent extends BaseStorageEvent {
     /** Which alternative is active: 0 = original, 1+ = alternative index + 1 */
     activeAlternativeIndex: number;
   }>;
+}
+
+/**
+ * Event: one tool call of a message started or finished.
+ *
+ * Written during a turn instead of re-saving the whole `tool_calls` array on
+ * every round (each earlier result was written again each time). Replay
+ * merges the call into the message's tool calls by id. When the turn ends, a
+ * `message_updated` carries the full array: versions that predate this event
+ * skip it and catch up from that snapshot. See `database/utils/toolCallEvents`.
+ */
+export interface MessageToolCallUpsertedEvent extends BaseStorageEvent {
+  type: 'message_tool_call_upserted';
+  /** Parent conversation ID */
+  conversationId: string;
+  /** Target message ID */
+  messageId: string;
+  data: {
+    tool_call: NonNullable<MessageUpdatedEvent['data']['tool_calls']>[number];
+  };
 }
 
 /**
@@ -526,6 +626,7 @@ export interface BranchMessageUpdatedEvent extends BaseStorageEvent {
     content: string;
     state: string;
     reasoning: string;
+    reasoning_segments: ReasoningSegmentEvent[];
     tool_calls: Array<{
       id: string;
     type: string;
@@ -640,7 +741,7 @@ export interface TaskUpdatedEvent extends BaseStorageEvent {
     status: string;
     priority: string;
     updated: number;
-    completedAt: number;
+    completedAt: number | null;
     dueDate: number;
     assignee: string;
     tagsJson: string;
@@ -706,10 +807,15 @@ export type WorkspaceEvent =
   | WorkspaceDeletedEvent
   | SessionCreatedEvent
   | SessionUpdatedEvent
+  | SessionDeletedEvent
   | StateSavedEvent
   | StateUpdatedEvent
   | StateDeletedEvent
-  | TraceAddedEvent;
+  | TraceAddedEvent
+  | ToolOperationStartedEvent
+  | ToolOperationCompletedEvent
+  | ToolOperationFailedEvent
+  | ToolOperationIndeterminateEvent;
 
 /**
  * Union of all conversation-related events
@@ -720,6 +826,7 @@ export type ConversationEvent =
   | ConversationDeletedEvent
   | MessageEvent
   | MessageUpdatedEvent
+  | MessageToolCallUpsertedEvent
   | MessageDeletedEvent
   | BranchCreatedEvent
   | BranchMessageEvent
@@ -756,10 +863,15 @@ export function isWorkspaceEvent(event: StorageEvent): event is WorkspaceEvent {
     'workspace_deleted',
     'session_created',
     'session_updated',
+    'session_deleted',
     'state_saved',
     'state_updated',
     'state_deleted',
     'trace_added',
+    'tool_operation_started',
+    'tool_operation_completed',
+    'tool_operation_failed',
+    'tool_operation_indeterminate',
   ].includes(event.type);
 }
 
@@ -773,6 +885,7 @@ export function isConversationEvent(event: StorageEvent): event is ConversationE
     'conversation_deleted',
     'message',
     'message_updated',
+    'message_tool_call_upserted',
     'message_deleted',
     'branch_created',
     'branch_message',
@@ -829,6 +942,7 @@ export function isUpdateEvent(event: StorageEvent): boolean {
     'state_updated',
     'conversation_updated',
     'message_updated',
+    'message_tool_call_upserted',
     'branch_message_updated',
     'branch_updated',
     'project_updated',
@@ -842,6 +956,7 @@ export function isUpdateEvent(event: StorageEvent): boolean {
 export function isDeletionEvent(event: StorageEvent): boolean {
   return [
     'workspace_deleted',
+    'session_deleted',
     'conversation_deleted',
     'state_deleted',
     'message_deleted',

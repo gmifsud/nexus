@@ -8,6 +8,9 @@ import { getErrorMessage } from '../../utils/errorUtils';
 import { getNexusPlugin } from '../../utils/pluginLocator';
 import { NexusPluginWithServices } from './tools/utils/pluginTypes';
 import type { WorkspaceTaskSummary } from '../taskManager/types';
+import type { SessionWorkflowPort } from '../../services/instructions/types';
+import type { WorkflowPreparationService } from '../../services/workflows/WorkflowPreparationService';
+import type { LoadWorkspaceParameters, LoadWorkspaceResult } from '../../database/types/workspace/ParameterTypes';
 
 // Import consolidated tools
 import { CreateStateTool } from './tools/states/createState';
@@ -17,6 +20,7 @@ import { UpdateStateTool } from './tools/states/updateState';
 import { ArchiveStateTool } from './tools/states/archiveState';
 import { CreateWorkspaceTool } from './tools/workspaces/createWorkspace';
 import { ListWorkspacesTool } from './tools/workspaces/listWorkspaces';
+import { SearchWorkspacesTool } from './tools/workspaces/searchWorkspaces';
 import { LoadWorkspaceTool } from './tools/workspaces/loadWorkspace';
 import { UpdateWorkspaceTool } from './tools/workspaces/updateWorkspace';
 import { ArchiveWorkspaceTool } from './tools/workspaces/archiveWorkspace';
@@ -59,6 +63,7 @@ export class MemoryManagerAgent extends BaseAgent {
    * TaskService reference for loadWorkspace integration (optional, set during plugin init)
    */
   private taskService: TaskServiceLike | null = null;
+  private workflowServices: { preparation: WorkflowPreparationService; activation: SessionWorkflowPort } | null = null;
   
   /**
    * App instance
@@ -145,9 +150,15 @@ export class MemoryManagerAgent extends BaseAgent {
     });
     this.registerLazyTool({
       slug: 'listWorkspaces', name: 'List Workspaces',
-      description: 'List available workspaces with filters and sorting',
+      description: 'List every available workspace with filters and sorting. Prefer searchWorkspaces when you already have a name fragment.',
       version: '1.0.0',
       factory: () => new ListWorkspacesTool(this),
+    });
+    this.registerLazyTool({
+      slug: 'searchWorkspaces', name: 'Search Workspaces',
+      description: 'Find workspaces by name, description, or folder without listing them all. Pass --load to auto-load when exactly one workspace matches.',
+      version: '1.0.0',
+      factory: () => new SearchWorkspacesTool(this),
     });
     this.registerLazyTool({
       slug: 'loadWorkspace', name: 'Load Workspace',
@@ -229,6 +240,25 @@ export class MemoryManagerAgent extends BaseAgent {
    */
   getWorkspaceServiceAsync(): Promise<WorkspaceService | null> {
     return Promise.resolve(this.workspaceService);
+  }
+
+  setWorkflowServices(preparation: WorkflowPreparationService, activation: SessionWorkflowPort): void {
+    this.workflowServices = { preparation, activation };
+  }
+
+  async getWorkflowServicesAsync(): Promise<{ preparation: WorkflowPreparationService; activation: SessionWorkflowPort } | null> {
+    if (this.workflowServices) return this.workflowServices;
+    const [preparation, activation] = await Promise.all([
+      this.plugin.getService<WorkflowPreparationService>('workflowPreparationService'),
+      this.plugin.getService<SessionWorkflowPort>('sessionWorkflowService')
+    ]);
+    if (!preparation || !activation) return null;
+    this.workflowServices = { preparation, activation };
+    return this.workflowServices;
+  }
+
+  readWorkspaceBriefing(params: LoadWorkspaceParameters): Promise<LoadWorkspaceResult> {
+    return new LoadWorkspaceTool(this).read(params);
   }
   
   /**

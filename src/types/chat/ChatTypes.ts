@@ -4,18 +4,49 @@
  */
 
 import type { ConversationBranch } from '../branch/BranchTypes';
+import type { AnthropicThinkingBlock } from '../llm/ProviderTypes';
 
 /** Token usage data for a message */
 export interface MessageUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  /** Input tokens served from the provider's prompt cache. */
+  cacheReadTokens?: number;
+  /** Input tokens written to the provider's prompt cache. */
+  cacheWriteTokens?: number;
+  /** Alias of cacheReadTokens; prefer cacheReadTokens. */
+  cachedTokens?: number;
+  reasoningTokens?: number;
+  audioTokens?: number;
+  /** Price the provider reported for this response, when it did. */
+  providerCost?: { totalCost: number; currency: string };
+  webSearchRequests?: number;
+  webSearchCost?: number;
 }
 
 /** Cost data for a message */
 export interface MessageCost {
   totalCost: number;
   currency: string;
+}
+
+/**
+ * One contiguous run of model reasoning, anchored to the point in the visible
+ * answer where the model produced it. A turn that thinks, writes, thinks again
+ * and writes again yields two segments, so the UI can render each block of
+ * thinking above the text it preceded instead of piling all of it on top.
+ */
+export interface ReasoningSegment {
+  /** Thinking text for this run. */
+  text: string;
+  /**
+   * Length of the assistant content already streamed when this run opened.
+   * Renderers slice `content` on these offsets to interleave thinking and text.
+   */
+  contentOffset: number;
+  /** Provider block id, when the provider labels its thinking blocks. */
+  blockId?: string;
 }
 
 export interface ChatMessage {
@@ -29,8 +60,16 @@ export interface ChatMessage {
   tokens?: number;
   isLoading?: boolean;
   metadata?: Record<string, unknown>;
+  /** Transient instruction to persist a regenerated message's metadata as a full replacement. */
+  replaceMetadata?: boolean;
   // Reasoning/thinking content from LLMs that support it (Claude, GPT-5, Gemini)
   reasoning?: string;
+  /**
+   * The same reasoning split into the runs the model actually emitted, each
+   * anchored to a `content` offset. Optional: messages stored before this
+   * existed (and providers that never split) fall back to `reasoning`.
+   */
+  reasoningSegments?: ReasoningSegment[];
 
   // Provider/model that generated this message
   provider?: string;
@@ -74,6 +113,20 @@ export interface ToolCall {
   parameters?: Record<string, unknown>;
   executionTime?: number;
   providerExecuted?: boolean;
+  /** Exact Anthropic thinking state; never derive this from the visible reasoning summary. */
+  anthropic_thinking_blocks?: AnthropicThinkingBlock[];
+  /** Complete Claude assistant blocks for exact server-tool replay in a client-tool continuation. */
+  anthropic_response_content?: Array<Record<string, unknown>>;
+  /** Mistral Large 4 assistant chunks (including ThinkChunk) for exact continuation replay. */
+  mistral_assistant_content?: Array<Record<string, unknown>>;
+  /**
+   * Google Gemini thought signature captured with the functionCall. Gemini 3+
+   * rejects a replayed functionCall without it (HTTP 400), so it must survive
+   * storage and be echoed when the turn is rebuilt for a later request.
+   */
+  thought_signature?: string;
+  /** OpenRouter reasoning entries captured with the call (Gemini-via-OpenRouter needs them replayed). */
+  reasoning_details?: Array<Record<string, unknown>>;
   /** Format the model used: 'bracket' = [TOOL_CALLS], 'xml' = <tool_call>, 'native' = OpenAI tool_calls */
   sourceFormat?: ToolCallFormat;
 }
@@ -106,6 +159,10 @@ export interface Conversation {
     chatSettings?: {
       providerId?: string;
       modelId?: string;
+      /** Budget committed together with this chat's model and compaction boundary. */
+      effectiveContextWindow?: number;
+      /** The model's whole window when that budget was committed. */
+      modelContextWindow?: number;
       systemPrompt?: string;
       workspaceId?: string;
       sessionId?: string;
@@ -113,15 +170,19 @@ export interface Conversation {
       contextNotes?: string[];
       thinking?: {
         enabled: boolean;
-        effort: 'low' | 'medium' | 'high';
+        effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
       };
       temperature?: number;
       agentProvider?: string;
       agentModel?: string;
       agentThinking?: {
         enabled: boolean;
-        effort: 'low' | 'medium' | 'high';
+        effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
       };
+      /** Subagent Creativity for this chat (0-1). Absent: the defaults apply. */
+      agentTemperature?: number;
+      /** Subagent context budget for this chat. Absent or null: the subagent model's default. */
+      agentContextWindow?: number | null;
     };
     promptId?: string;
     workflowId?: string;

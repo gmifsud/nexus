@@ -156,7 +156,7 @@ export const getMobileUnavailableFeatures = (): string[] => {
         'WebLLM/Nexus local models',
         'ChatGPT Codex OAuth provider',
         'Claude Code subscription provider',
-        'Gemini CLI Google-login provider',
+        'Antigravity CLI Google-login provider',
     ];
 };
 
@@ -165,7 +165,9 @@ export const getMobileUnavailableFeatures = (): string[] => {
  * These providers make direct HTTP requests without SDK dependencies.
  */
 export const MOBILE_COMPATIBLE_PROVIDERS = [
+    'openai-compatible', // Named HTTP endpoints use requestUrl on mobile
     'openai',       // Uses requestUrl-backed REST transport
+    'openai-codex', // Buffered requestUrl SSE transport; device-code login on mobile
     'anthropic',    // Uses requestUrl-backed REST transport
     'google',       // Uses requestUrl-backed REST transport
     'mistral',      // Uses requestUrl-backed REST transport
@@ -181,7 +183,6 @@ export const MOBILE_COMPATIBLE_PROVIDERS = [
  * Providers that remain desktop only due to local runtime or desktop-specific OAuth.
  */
 export const DESKTOP_ONLY_PROVIDERS = [
-    'openai-codex',  // OAuth callback server remains desktop only
     'anthropic-claude-code', // Local Claude Code runtime + desktop auth
     'google-gemini-cli', // Local Gemini CLI runtime + desktop auth
     'github-copilot', // OAuth device flow requires desktop
@@ -209,6 +210,7 @@ export const isProviderComingSoon = (providerId: string): boolean => {
  * Check if a provider is compatible with the current platform
  */
 export const isProviderCompatible = (providerId: string): boolean => {
+    if (providerId.startsWith('openai-compatible-')) return true;
     // Coming soon providers are not available anywhere
     if (isProviderComingSoon(providerId)) {
         return false;

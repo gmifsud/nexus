@@ -1,22 +1,36 @@
 import type { App } from 'obsidian';
 import type NexusPlugin from '../../../main';
 import { StaticModelsService } from '../../../services/StaticModelsService';
-import type { ThinkingSettings } from '../../../types/llm/ProviderTypes';
+import type {
+  DefaultRealtimeVoiceModelSettings,
+  DefaultSpeechModelSettings,
+  LLMProviderConfig,
+  ThinkingSettings
+} from '../../../types/llm/ProviderTypes';
 import { getNexusPlugin } from '../../../utils/pluginLocator';
 import { ModelSelectionUtility } from '../utils/ModelSelectionUtility';
 import type { ModelOption, PromptOption } from '../types/SelectionTypes';
 import type { ModelAgentWorkspaceContextService, ModelAgentWorkspaceState } from './ModelAgentWorkspaceContextService';
+import { buildOpenAICompatibleModels, OPENAI_COMPATIBLE_CONTEXT_WINDOW } from '../../../services/llm/adapters/openai-compatible/OpenAICompatibleConfig';
+import { resolveAgentTemperature } from '../../../services/llm/utils/SubagentModelResolver';
+import { getContextWindowOverrideKey } from '../utils/ContextWindowSettings';
+import { DEFAULT_IMAGE_MODEL } from '../../../services/llm/types/ImageTypes';
 
 interface PluginWithSettings {
   settings?: {
     settings?: {
       llmProviders?: {
+        providers?: Record<string, LLMProviderConfig>;
         defaultThinking?: ThinkingSettings;
         defaultTemperature?: number;
         agentModel?: { provider: string; model: string };
         agentThinking?: ThinkingSettings;
-        defaultImageModel?: { provider: 'google' | 'openrouter'; model: string };
+        agentTemperature?: number;
+        agentContextWindowOverrides?: Record<string, number>;
+        defaultImageModel?: { provider: 'google' | 'openrouter' | 'openai'; model: string };
         defaultTranscriptionModel?: { provider: string; model: string };
+        defaultSpeechModel?: DefaultSpeechModelSettings;
+        defaultRealtimeVoiceModel?: DefaultRealtimeVoiceModelSettings;
       };
       defaultWorkspaceId?: string;
       defaultPromptId?: string;
@@ -35,8 +49,18 @@ export interface ModelAgentDefaultState {
   agentProvider: string | null;
   agentModel: string | null;
   agentThinkingSettings: ThinkingSettings;
-  imageProvider: 'google' | 'openrouter';
+  /** Subagent Creativity a new chat starts with. */
+  agentTemperature: number;
+  /** Subagent context budget a new chat starts with; null uses the model's default. */
+  agentContextWindow: number | null;
+  imageProvider: 'google' | 'openrouter' | 'openai';
   imageModel: string;
+  speechProvider: DefaultSpeechModelSettings['provider'] | null;
+  speechModel: DefaultSpeechModelSettings['model'] | null;
+  speechVoice: DefaultSpeechModelSettings['voice'] | null;
+  realtimeVoiceProvider: DefaultRealtimeVoiceModelSettings['provider'] | null;
+  realtimeVoiceModel: DefaultRealtimeVoiceModelSettings['model'] | null;
+  realtimeVoiceVoice: DefaultRealtimeVoiceModelSettings['voice'] | null;
   transcriptionProvider: string | null;
   transcriptionModel: string | null;
   temperature: number;
@@ -98,8 +122,16 @@ export class ModelAgentDefaultsResolver {
       agentProvider: llmProviders?.agentModel?.provider || null,
       agentModel: llmProviders?.agentModel?.model || null,
       agentThinkingSettings,
+      agentTemperature: resolveAgentTemperature(null, llmProviders),
+      agentContextWindow: this.resolveAgentContextWindowDefault(llmProviders),
       imageProvider: llmProviders?.defaultImageModel?.provider || 'google',
-      imageModel: llmProviders?.defaultImageModel?.model || 'gemini-2.5-flash-image',
+      imageModel: llmProviders?.defaultImageModel?.model || DEFAULT_IMAGE_MODEL,
+      speechProvider: llmProviders?.defaultSpeechModel?.provider || null,
+      speechModel: llmProviders?.defaultSpeechModel?.model || null,
+      speechVoice: llmProviders?.defaultSpeechModel?.voice || null,
+      realtimeVoiceProvider: llmProviders?.defaultRealtimeVoiceModel?.provider || null,
+      realtimeVoiceModel: llmProviders?.defaultRealtimeVoiceModel?.model || null,
+      realtimeVoiceVoice: llmProviders?.defaultRealtimeVoiceModel?.voice || null,
       transcriptionProvider: llmProviders?.defaultTranscriptionModel?.provider || null,
       transcriptionModel: llmProviders?.defaultTranscriptionModel?.model || null,
       temperature: llmProviders?.defaultTemperature ?? 0.5
@@ -128,6 +160,20 @@ export class ModelAgentDefaultsResolver {
       return discoveredModel;
     }
 
+    const config = this.getPlugin()?.settings?.settings?.llmProviders?.providers?.[providerId];
+    if (config?.driverKind === 'openai-compatible') {
+      const model = buildOpenAICompatibleModels(config).find(candidate => candidate.id === modelId);
+      return {
+        providerId,
+        providerName: config.openaiCompatible?.displayName || 'OpenAI-compatible',
+        modelId,
+        modelName: model?.name || modelId,
+        contextWindow: model?.contextWindow || OPENAI_COMPATIBLE_CONTEXT_WINDOW,
+        maxOutputTokens: model?.maxOutputTokens,
+        supportsThinking: model?.supportsThinking ?? false
+      };
+    }
+
     const staticModel = this.staticModelsService.findModel(providerId, modelId);
     if (staticModel) {
       return {
@@ -136,6 +182,7 @@ export class ModelAgentDefaultsResolver {
         modelId,
         modelName: staticModel.name,
         contextWindow: staticModel.contextWindow,
+        maxOutputTokens: staticModel.maxTokens,
         supportsThinking: staticModel.capabilities.supportsThinking
       };
     }
@@ -145,9 +192,19 @@ export class ModelAgentDefaultsResolver {
       providerName: ModelSelectionUtility.getProviderDisplayName(providerId),
       modelId,
       modelName: modelId,
-      contextWindow: 128000,
+      contextWindow: ['ollama', 'lmstudio', 'webllm'].includes(providerId) ? 4096 : 128000,
       supportsThinking: false
     };
+  }
+
+  /** The saved subagent limit for the default subagent model, if any. */
+  private resolveAgentContextWindowDefault(
+    llmProviders: { agentModel?: { provider: string; model: string }; agentContextWindowOverrides?: Record<string, number> } | undefined
+  ): number | null {
+    const agentModel = llmProviders?.agentModel;
+    if (!agentModel?.provider || !agentModel.model) return null;
+    const value = llmProviders?.agentContextWindowOverrides?.[getContextWindowOverrideKey(agentModel.provider, agentModel.model)];
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
   }
 
   private getPlugin(): PluginWithSettings | null {
@@ -155,6 +212,6 @@ export class ModelAgentDefaultsResolver {
       return this.deps.getPlugin();
     }
 
-    return getNexusPlugin<NexusPlugin>(this.deps.app) as unknown as PluginWithSettings | null;
+    return getNexusPlugin<NexusPlugin>(this.deps.app);
   }
 }

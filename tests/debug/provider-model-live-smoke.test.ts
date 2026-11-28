@@ -7,14 +7,20 @@
  *   RUN_MODEL_SMOKE=1 npx jest tests/debug/provider-model-live-smoke.test.ts --runInBand --no-coverage --verbose
  *
  * Run one provider/model:
- *   RUN_MODEL_SMOKE=1 MODEL_SMOKE_PROVIDER=openai MODEL_SMOKE_MODEL=gpt-5.5 npx jest tests/debug/provider-model-live-smoke.test.ts --runInBand --no-coverage --verbose
- *   RUN_MODEL_SMOKE=1 MODEL_SMOKE_PROVIDER=openrouter MODEL_SMOKE_MODEL=gpt-5.5 npx jest tests/debug/provider-model-live-smoke.test.ts --runInBand --no-coverage --verbose
- *   RUN_MODEL_SMOKE=1 MODEL_SMOKE_PROVIDER=openai-codex MODEL_SMOKE_MODEL=gpt-5.5 npx jest tests/debug/provider-model-live-smoke.test.ts --runInBand --no-coverage --verbose
+ *   RUN_MODEL_SMOKE=1 MODEL_SMOKE_PROVIDER=openai MODEL_SMOKE_MODEL=gpt-5.6-sol npx jest tests/debug/provider-model-live-smoke.test.ts --runInBand --no-coverage --verbose
+ *   RUN_MODEL_SMOKE=1 MODEL_SMOKE_PROVIDER=openrouter MODEL_SMOKE_MODEL=gpt-5.6-sol npx jest tests/debug/provider-model-live-smoke.test.ts --runInBand --no-coverage --verbose
+ *   RUN_MODEL_SMOKE=1 MODEL_SMOKE_PROVIDER=openai-codex MODEL_SMOKE_MODEL=gpt-5.6-sol npx jest tests/debug/provider-model-live-smoke.test.ts --runInBand --no-coverage --verbose
  *
  * Provider-specific overrides when running all:
- *   OPENAI_SMOKE_MODEL=gpt-5.5
- *   OPENROUTER_SMOKE_MODEL=openai/gpt-5.5
- *   CODEX_SMOKE_MODEL=gpt-5.5
+ *   OPENAI_SMOKE_MODEL=gpt-5.6-sol
+ *   OPENROUTER_SMOKE_MODEL=openai/gpt-5.6-sol
+ *   CODEX_SMOKE_MODEL=gpt-5.6-sol
+ *
+ * Every call sends a temperature, as the chat view always does (default 0.5),
+ * so a model that rejects sampling parameters fails here instead of in chat.
+ * MODEL_SMOKE_TEMPERATURE overrides the value; set it to "none" to omit it.
+ * Anthropic also checks streaming with stored compaction-message metadata and
+ * rejection of an invalid model; fixtures cannot prove API request acceptance.
  */
 
 import * as fs from 'node:fs';
@@ -31,11 +37,13 @@ import { OpenAIAdapter } from '../../src/services/llm/adapters/openai/OpenAIAdap
 import { OpenRouterAdapter } from '../../src/services/llm/adapters/openrouter/OpenRouterAdapter';
 import { OpenAICodexAdapter, type CodexOAuthTokens } from '../../src/services/llm/adapters/openai-codex/OpenAICodexAdapter';
 import { GoogleAdapter } from '../../src/services/llm/adapters/google/GoogleAdapter';
+import { RequestyAdapter } from '../../src/services/llm/adapters/requesty/RequestyAdapter';
+import { AnthropicAdapter } from '../../src/services/llm/adapters/anthropic/AnthropicAdapter';
 import type { GenerateOptions, LLMResponse } from '../../src/services/llm/adapters/types';
 
 jest.setTimeout(240_000);
 
-type SmokeProvider = 'openai' | 'openrouter' | 'openai-codex' | 'google';
+type SmokeProvider = 'openai' | 'openrouter' | 'openai-codex' | 'google' | 'requesty' | 'anthropic';
 
 interface ProviderSettingsShape {
   llmProviders?: {
@@ -59,7 +67,7 @@ interface SmokeTarget {
 }
 
 const RUN_LIVE = process.env.RUN_MODEL_SMOKE === '1';
-const PROVIDERS: SmokeProvider[] = ['openai', 'openrouter', 'openai-codex', 'google'];
+const PROVIDERS: SmokeProvider[] = ['openai', 'openrouter', 'openai-codex', 'google', 'requesty', 'anthropic'];
 
 function readDotEnv(): Map<string, string> {
   const envPath = path.join(process.cwd(), '.env');
@@ -128,6 +136,10 @@ function normalizeModelForProvider(provider: SmokeProvider, model: string): stri
     return model.slice('google/'.length);
   }
 
+  if (provider === 'anthropic' && model.startsWith('anthropic/')) {
+    return model.slice('anthropic/'.length);
+  }
+
   return model;
 }
 
@@ -138,6 +150,8 @@ function getProviderModel(provider: SmokeProvider): string {
     openrouter: getEnv('OPENROUTER_SMOKE_MODEL'),
     'openai-codex': getEnv('CODEX_SMOKE_MODEL'),
     google: getEnv('GOOGLE_SMOKE_MODEL'),
+    requesty: getEnv('REQUESTY_SMOKE_MODEL'),
+    anthropic: getEnv('ANTHROPIC_SMOKE_MODEL'),
   }[provider];
 
   const model = providerOverride || sharedOverride || DEFAULT_MODELS[provider];
@@ -190,7 +204,7 @@ function setRequestUrlToRealFetch(): void {
   });
 }
 
-function createAdapter(provider: SmokeProvider): OpenAIAdapter | OpenRouterAdapter | OpenAICodexAdapter | GoogleAdapter {
+function createAdapter(provider: SmokeProvider): OpenAIAdapter | OpenRouterAdapter | OpenAICodexAdapter | GoogleAdapter | RequestyAdapter | AnthropicAdapter {
   if (provider === 'openai') {
     const apiKey = getEnv('OPENAI_API_KEY');
     if (!apiKey) {
@@ -215,6 +229,22 @@ function createAdapter(provider: SmokeProvider): OpenAIAdapter | OpenRouterAdapt
     return new GoogleAdapter(apiKey);
   }
 
+  if (provider === 'requesty') {
+    const apiKey = getEnv('REQUESTY_API_KEY');
+    if (!apiKey) {
+      throw new Error('REQUESTY_API_KEY is required for Requesty smoke tests');
+    }
+    return new RequestyAdapter(apiKey);
+  }
+
+  if (provider === 'anthropic') {
+    const apiKey = getEnv('ANTHROPIC_API_KEY');
+    if (!apiKey) {
+      throw new Error('ANTHROPIC_API_KEY is required for Anthropic smoke tests');
+    }
+    return new AnthropicAdapter(apiKey);
+  }
+
   const tokens = loadCodexTokensFromLocalDataJson();
   if (!tokens) {
     throw new Error('Codex OAuth tokens are required in data.json for Codex smoke tests');
@@ -229,9 +259,19 @@ async function callModel(target: SmokeTarget): Promise<LLMResponse> {
     systemPrompt: 'Follow the user instruction exactly.',
   };
 
+  const temperature = getEnv('MODEL_SMOKE_TEMPERATURE') || '0.5';
+  if (temperature !== 'none') {
+    options.temperature = Number(temperature);
+  }
+
   // Codex currently rejects max_output_tokens on the OAuth endpoint.
   if (target.provider !== 'openai-codex') {
     options.maxTokens = Number(getEnv('MODEL_SMOKE_MAX_TOKENS') || 64);
+  }
+
+  if (target.provider === 'google') {
+    options.enableThinking = true;
+    options.thinkingEffort = 'low';
   }
 
   return adapter.generateUncached(
@@ -256,5 +296,69 @@ describeLive('generic provider model live smoke', () => {
       expect(response.text.trim().length).toBeGreaterThan(0);
       expect(response.text.toUpperCase()).toContain('OK');
     });
+
+    if (target.provider === 'google') {
+      it(`streams ${target.model} with thinking levels through the mobile HTTP fallback`, async () => {
+        const adapter = createAdapter(target.provider);
+        let text = '';
+        let complete = false;
+        for await (const chunk of adapter.generateStreamAsync('Reply with exactly OK.', {
+          model: target.model, maxTokens: 4096, enableThinking: true, thinkingEffort: 'xhigh'
+        })) {
+          text += chunk.content;
+          complete ||= chunk.complete;
+        }
+        expect(text.toUpperCase()).toContain('OK');
+        expect(complete).toBe(true);
+      });
+
+      it('surfaces a Google streaming rejection instead of an empty completion', async () => {
+        const consume = async () => {
+          for await (const chunk of createAdapter('google').generateStreamAsync('OK', {
+            model: 'nexus-invalid-model-for-error-smoke', maxTokens: 64
+          })) {
+            expect(chunk.complete).toBe(false);
+          }
+        };
+        await expect(consume()).rejects.toThrow();
+      });
+    }
+
+    if (target.provider === 'anthropic') {
+      it(`streams ${target.model} with Nexus compaction message metadata`, async () => {
+        const adapter = createAdapter(target.provider);
+        let text = '';
+        let complete = false;
+        for await (const chunk of adapter.generateStreamAsync('', {
+          model: target.model,
+          maxTokens: 64,
+          enableThinking: false,
+          conversationHistory: [{
+            id: 'handoff_summary_smoke', role: 'user', timestamp: Date.now(),
+            conversationId: 'compaction-smoke',
+            content: 'Reply with exactly this token and no other words: OK'
+          }]
+        })) {
+          text += chunk.content;
+          complete ||= chunk.complete;
+        }
+        expect(text.toUpperCase()).toContain('OK');
+        expect(complete).toBe(true);
+      });
+
+      it('surfaces an Anthropic streaming rejection instead of completing silently', async () => {
+        const adapter = createAdapter(target.provider);
+        const consume = async () => {
+          for await (const chunk of adapter.generateStreamAsync('OK', {
+            model: 'nexus-invalid-model-for-error-smoke', maxTokens: 64
+          })) {
+            expect(chunk.complete).toBe(false);
+          }
+        };
+        await expect(consume()).rejects.toMatchObject({
+          name: 'ProviderHttpError', response: { status: 404 }
+        });
+      });
+    }
   }
 });

@@ -12,8 +12,8 @@ import {
   ImageValidationResult,
   ImageCostDetails,
   ImageGenerationError,
-  ImageProvider,
   ImageModel,
+  ImageModelFeatures,
   ImageUsage
 } from '../types/ImageTypes';
 import { ProviderCapabilities, ModelInfo, CostDetails } from './types';
@@ -55,10 +55,38 @@ export abstract class BaseImageAdapter extends BaseAdapter {
   abstract getSupportedImageSizes(): string[];
   abstract getImageModelPricing(model: string): Promise<CostDetails | null>;
 
+  /** Optional request features a model accepts. Adapters override this per model. */
+  protected getImageModelFeatures(_model: string): ImageModelFeatures {
+    return {};
+  }
+
+  /** Aspect ratios a model accepts, or null when the adapter does not know. */
+  protected getModelAspectRatios(_model: string): readonly string[] | null {
+    return null;
+  }
+
+  /** How long one generation may take before it is abandoned. */
+  protected getGenerationTimeoutMs(_params: ImageGenerationParams): number {
+    return 120_000;
+  }
+
   /**
    * Generate image with comprehensive validation and error handling
    */
   async generateImageSafely(params: ImageGenerationParams): Promise<ImageGenerationResult> {
+    const { result } = await this.generateImageWithResponse(params);
+    return result;
+  }
+
+  /**
+   * Same as generateImageSafely, but also hands back the raw provider response
+   * so the caller can save the bytes without a second paid generation.
+   * `response` is present only when `result.success` is true.
+   */
+  async generateImageWithResponse(params: ImageGenerationParams): Promise<{
+    result: ImageGenerationResult;
+    response?: ImageGenerationResponse;
+  }> {
     const startTime = Date.now();
 
     try {
@@ -66,9 +94,11 @@ export abstract class BaseImageAdapter extends BaseAdapter {
       const validation = this.validateImageParams(params);
       if (!validation.isValid) {
         return {
-          success: false,
-          error: `Parameter validation failed: ${validation.errors.join(', ')}`,
-          validationErrors: validation.errors
+          result: {
+            success: false,
+            error: `Parameter validation failed: ${validation.errors.join(', ')}`,
+            validationErrors: validation.errors
+          }
         };
       }
 
@@ -76,10 +106,17 @@ export abstract class BaseImageAdapter extends BaseAdapter {
       const finalParams = { ...params, ...validation.adjustedParams };
 
       // Generate the image with timeout
-      const response = await Promise.race([
-        this.generateImage(finalParams),
-        this.createTimeoutPromise(120000) // 2 minute timeout
-      ]);
+      const timeout = this.createTimeout(this.getGenerationTimeoutMs(finalParams));
+      let response: ImageGenerationResponse;
+      try {
+        response = await Promise.race([
+          this.generateImage(finalParams),
+          timeout.promise
+        ]);
+      } finally {
+        // Without this the timer outlives a finished generation by up to two minutes.
+        timeout.cancel();
+      }
 
       const generationTime = Date.now() - startTime;
 
@@ -87,23 +124,26 @@ export abstract class BaseImageAdapter extends BaseAdapter {
       const cost = await this.calculateImageCost(response, finalParams.model || this.currentModel);
 
       return {
-        success: true,
-        data: {
-          imagePath: finalParams.savePath,
-          prompt: finalParams.prompt,
-          revisedPrompt: response.revisedPrompt,
-          model: finalParams.model || this.currentModel,
-          provider: this.name as ImageProvider,
-          dimensions: response.dimensions,
-          fileSize: response.imageData.length,
-          format: response.format,
-          cost: cost || undefined,
-          usage: response.usage,
-          metadata: {
-            ...response.metadata,
-            generationTimeMs: generationTime
+        result: {
+          success: true,
+          data: {
+            imagePath: finalParams.savePath,
+            prompt: finalParams.prompt,
+            revisedPrompt: response.revisedPrompt,
+            model: finalParams.model || this.currentModel,
+            provider: this.name,
+            dimensions: response.dimensions,
+            fileSize: response.imageData.length,
+            format: response.format,
+            cost: cost || undefined,
+            usage: response.usage,
+            metadata: {
+              ...response.metadata,
+              generationTimeMs: generationTime
+            }
           }
-        }
+        },
+        response
       };
     } catch (error) {
       const generationTime = Date.now() - startTime;
@@ -111,35 +151,47 @@ export abstract class BaseImageAdapter extends BaseAdapter {
       
       if (error instanceof ImageGenerationError) {
         return {
-          success: false,
-          error: error.message
+          result: {
+            success: false,
+            error: error.message
+          }
         };
       }
 
       // Handle timeout specifically
       if (error instanceof Error && error.message === 'Image generation timed out') {
         return {
-          success: false,
-          error: `Image generation timed out after ${Math.round(generationTime / 1000)}s. This can happen with complex prompts or high server load. Please try again with a simpler prompt.`
+          result: {
+            success: false,
+            error: `Image generation timed out after ${Math.round(generationTime / 1000)}s. This can happen with complex prompts or high server load. Please try again with a simpler prompt.`
+          }
         };
       }
 
       return {
-        success: false,
-        error: `Image generation failed: ${error instanceof Error ? error.message : 'Unknown error'}`
+        result: {
+          success: false,
+          error: `Image generation failed: ${error instanceof Error ? error.message : 'Unknown error'}`
+        }
       };
     }
   }
 
   /**
-   * Create a timeout promise that rejects after specified milliseconds
+   * Create a promise that rejects after the given milliseconds, and a cancel
+   * that clears its timer once the race it guards has settled.
    */
-  private createTimeoutPromise(timeoutMs: number): Promise<never> {
-    return new Promise((_, reject) => {
-      window.setTimeout(() => {
+  private createTimeout(timeoutMs: number): { promise: Promise<never>; cancel: () => void } {
+    let timer: number | undefined;
+    const promise = new Promise<never>((_, reject) => {
+      timer = window.setTimeout(() => {
         reject(new Error('Image generation timed out'));
       }, timeoutMs);
     });
+    return {
+      promise,
+      cancel: () => window.clearTimeout(timer)
+    };
   }
 
   /**
@@ -235,11 +287,71 @@ export abstract class BaseImageAdapter extends BaseAdapter {
 
     // Format validation removed - Google Imagen only outputs PNG
 
+    this.validateModelFeatureParams(params, errors, warnings);
+
     return {
       isValid: errors.length === 0,
       errors,
       warnings
     };
+  }
+
+  /**
+   * Reject feature combinations before anything is billed. A model that cannot
+   * produce the requested format must fail here: quietly returning a PNG would
+   * charge for the wrong thing. Complexity only tunes the result, so a model
+   * without it warns and ignores it, like imageSize on a pixel-sized model.
+   */
+  private validateModelFeatureParams(params: ImageGenerationParams, errors: string[], warnings: string[]): void {
+    const model = params.model || this.currentModel;
+    const features = this.getImageModelFeatures(model);
+    const { outputFormat, frameCount, frameDurationMs, markupImage, referenceImages } = params;
+    const hasReferences = !!referenceImages && referenceImages.length > 0;
+
+    const aspectRatios = this.getModelAspectRatios(model);
+    if (params.aspectRatio && !params.size && aspectRatios && !aspectRatios.includes(params.aspectRatio)) {
+      errors.push(`${model} on ${this.name} does not support aspect ratio ${params.aspectRatio}. Supported: ${aspectRatios.join(', ')}`);
+    }
+
+    if (params.numberOfImages && params.numberOfImages > 1) {
+      warnings.push(`Each request makes one image; numberOfImages ${params.numberOfImages} ignored. Call once per image`);
+    }
+
+    if (params.complexity && !features.complexity) {
+      warnings.push(`${model} has no complexity setting; complexity ${params.complexity} ignored`);
+    }
+
+    if (outputFormat && !features.svgAndGif) {
+      errors.push(`${model} on ${this.name} cannot produce ${outputFormat} output`);
+    }
+    if (outputFormat && hasReferences) {
+      errors.push(`${outputFormat} output cannot use referenceImages: it is generation only`);
+    }
+
+    if (outputFormat !== 'gif' && (frameCount !== undefined || frameDurationMs !== undefined)) {
+      errors.push('frameCount and frameDurationMs require outputFormat "gif"');
+    }
+    if (frameCount !== undefined && (!Number.isInteger(frameCount) || frameCount < 2 || frameCount > 16)) {
+      errors.push('frameCount must be a whole number from 2 to 16');
+    }
+    if (frameDurationMs !== undefined && (!Number.isInteger(frameDurationMs) || frameDurationMs < 20)) {
+      errors.push('frameDurationMs must be a whole number of at least 20');
+    }
+
+    if (markupImage) {
+      if (!features.markup) {
+        errors.push(`${model} on ${this.name} does not support markupImage`);
+      }
+      if (!hasReferences) {
+        errors.push('markupImage annotates the first reference image, so referenceImages is required');
+      }
+      if (!markupImage.toLowerCase().endsWith('.png')) {
+        errors.push(`markupImage must be a transparent PNG: ${markupImage}`);
+      }
+      if (outputFormat) {
+        errors.push(`markupImage cannot be combined with ${outputFormat} output`);
+      }
+    }
   }
 
   /**

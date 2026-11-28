@@ -12,6 +12,10 @@ import { IAgent } from '../interfaces/IAgent';
 import { GetToolsTool, UseToolTool } from './tools';
 import { ToolBatchExecutionService } from './services/ToolBatchExecutionService';
 import { ToolCliNormalizer } from './services/ToolCliNormalizer';
+import {
+  ToolOperationService,
+  type ToolOperationPersistenceProvider,
+} from './services/ToolOperationService';
 
 /**
  * Schema data injected at startup for dynamic tool descriptions
@@ -19,10 +23,28 @@ import { ToolCliNormalizer } from './services/ToolCliNormalizer';
  * without needing to call discovery tools first.
  */
 export interface SchemaData {
-  workspaces: { name: string; description?: string }[];
+  workspaces: WorkspaceDiscoveryEntry[];
   customAgents: { name: string; description?: string }[];
   vaultRoot: string[];
 }
+
+/**
+ * Reads the current workspace names on demand.
+ *
+ * SchemaData is a boot-time snapshot, and it is empty whenever SQLite was not
+ * yet query-ready at agent registration. An agent that sees no workspaces at
+ * discovery has nothing to pick from and invents a name instead, so getTools
+ * resolves the list live at call time rather than trusting the snapshot.
+ */
+export interface WorkspaceDiscoveryEntry {
+  name: string;
+  description?: string;
+  id?: string;
+  workflows?: import('../../services/workspace/WorkspaceSummaryService').WorkflowSummary[];
+  workflowCount?: number;
+  workflowsTruncated?: boolean;
+}
+export type WorkspaceNameProvider = () => Promise<WorkspaceDiscoveryEntry[]>;
 
 /**
  * Configuration for ToolManager agent
@@ -51,8 +73,15 @@ export class ToolManagerAgent extends BaseAgent {
    * @param app Obsidian app instance
    * @param agentRegistry Map of all registered agents (excluding toolManager itself)
    * @param schemaData Dynamic data for tool descriptions (workspaces, custom agents, vault structure)
+   * @param workspaceProvider Live workspace-name lookup used by getTools when the snapshot is stale or empty
    */
-  constructor(app: App, agentRegistry: Map<string, IAgent>, schemaData?: SchemaData) {
+  constructor(
+    app: App,
+    agentRegistry: Map<string, IAgent>,
+    schemaData?: SchemaData,
+    workspaceProvider?: WorkspaceNameProvider,
+    operationPersistenceProvider?: ToolOperationPersistenceProvider
+  ) {
     super(
       ToolManagerConfig.name,
       ToolManagerConfig.description,
@@ -64,11 +93,16 @@ export class ToolManagerAgent extends BaseAgent {
 
     // Default schema data if not provided
     const data: SchemaData = schemaData || { workspaces: [], customAgents: [], vaultRoot: [] };
-    this.toolBatchExecutionService = new ToolBatchExecutionService(app, agentRegistry, data.workspaces);
+    this.toolBatchExecutionService = new ToolBatchExecutionService(
+      app,
+      agentRegistry,
+      data.workspaces,
+      new ToolOperationService(operationPersistenceProvider)
+    );
     this.toolCliNormalizer = new ToolCliNormalizer(agentRegistry);
 
     // Register the two tools with schema data
-    this.getToolsTool = new GetToolsTool(agentRegistry, data);
+    this.getToolsTool = new GetToolsTool(agentRegistry, data, workspaceProvider);
     this.useToolTool = new UseToolTool(this.toolBatchExecutionService, this.toolCliNormalizer);
     this.registerTool(this.getToolsTool);
     this.registerTool(this.useToolTool);
@@ -110,5 +144,9 @@ export class ToolManagerAgent extends BaseAgent {
 
   refreshSchemaData(schemaData: SchemaData): void {
     this.getToolsTool.refreshDescription(schemaData);
+  }
+
+  invalidateWorkspaceDiscovery(): void {
+    this.getToolsTool.invalidateWorkspaceCache();
   }
 }

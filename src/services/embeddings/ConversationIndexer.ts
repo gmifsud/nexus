@@ -17,6 +17,12 @@ import { EmbeddingService } from './EmbeddingService';
 import { buildQAPairs } from './QAPairBuilder';
 import type { MessageData } from '../../types/storage/HybridStorageTypes';
 import type { SQLiteCacheManager } from '../../database/storage/SQLiteCacheManager';
+import {
+  SaveCadence,
+  describeCacheSaveFailure,
+  readCacheSizeBytes,
+  type CacheSaveStage
+} from './CacheSavePolicy';
 
 /**
  * Row shape for the embedding_backfill_state table.
@@ -35,6 +41,29 @@ interface BackfillStateRow {
 
 /** Primary key used in the embedding_backfill_state table */
 const CONVERSATION_BACKFILL_ID = 'conversation_backfill';
+
+/** The conversation columns the backfill reads. */
+interface ConversationRow {
+  id: string;
+  metadataJson: string | null;
+  workspaceId: string | null;
+  sessionId: string | null;
+}
+
+/**
+ * Branch conversations (metadata carries parentConversationId) are variants of
+ * their parent and are not indexed on their own. Malformed metadata counts as
+ * a non-branch.
+ */
+function isNotBranch(conv: ConversationRow): boolean {
+  if (!conv.metadataJson) return true;
+  try {
+    const metadata = JSON.parse(conv.metadataJson) as Record<string, unknown>;
+    return !metadata.parentConversationId;
+  } catch {
+    return true;
+  }
+}
 
 /**
  * Progress callback signature emitted by the indexer to the owning queue.
@@ -67,6 +96,10 @@ export class ConversationIndexer {
     db: SQLiteCacheManager,
     embeddingService: EmbeddingService,
     onProgress: (progress: ConversationIndexerProgress) => void,
+    /**
+     * Floor on how often a snapshot is written, in conversations. The interval
+     * in force also scales with the size of the database; see CacheSavePolicy.
+     */
     saveInterval = 10
   ) {
     this.db = db;
@@ -103,6 +136,22 @@ export class ConversationIndexer {
 
     this.abortSignal = abortSignal;
 
+    // The resume checkpoint as it currently stands, kept outside the try so
+    // the catch can write it back instead of nulling it.
+    //
+    // Nulling it is what the catch used to do, and it is expensive: the resume
+    // at the top of this method keys entirely off lastProcessedConversationId,
+    // so a null restarts the backfill at conversation zero and re-embeds every
+    // conversation in the vault at full API cost. Section 6b of
+    // docs/plans/sqlite-cache-persistence-plan.md. These are seeded from the
+    // stored row before anything can throw, so an error early in the run
+    // preserves what the last run reached rather than erasing it.
+    let checkpointId: string | null = null;
+    let checkpointProcessed = 0;
+    let checkpointTotal = 0;
+
+    const saveCadence = new SaveCadence({ minItems: this.saveInterval, db: this.db });
+
     try {
       // Check existing backfill state for resume support
       const existingState = await this.db.queryOne<BackfillStateRow>(
@@ -110,39 +159,34 @@ export class ConversationIndexer {
         [CONVERSATION_BACKFILL_ID]
       );
 
-      // If already completed, nothing to do
+      checkpointId = existingState?.lastProcessedConversationId ?? null;
+      checkpointProcessed = existingState?.processedConversations ?? 0;
+      checkpointTotal = existingState?.totalConversations ?? 0;
+
+      // A completed backfill is not the end of the story. Conversations can
+      // reach this cache after the backfill finished: replayed from the event
+      // store after a cache rebuild, arrived by sync from another device, or
+      // simply not yet replayed when the backfill ran. Index exactly those,
+      // found by an anti-join, rather than walking the whole history again.
       if (existingState && existingState.status === 'completed') {
-        return { total: 0, processed: 0 };
+        return await this.catchUp(existingState, saveCadence, yieldInterval);
       }
 
       // Get all non-branch conversations, newest first
-      const allConversations = await this.db.query<{
-        id: string;
-        metadataJson: string | null;
-        workspaceId: string | null;
-        sessionId: string | null;
-      }>(
+      const allConversations = await this.db.query<ConversationRow>(
         'SELECT id, metadataJson, workspaceId, sessionId FROM conversations ORDER BY created DESC'
       );
 
       // Filter out branch conversations (those with parentConversationId)
-      const nonBranchConversations = allConversations.filter(conv => {
-        if (!conv.metadataJson) return true;
-        try {
-          const metadata = JSON.parse(conv.metadataJson) as Record<string, unknown>;
-          return !metadata.parentConversationId;
-        } catch {
-          return true;
-        }
-      });
+      const nonBranchConversations = allConversations.filter(isNotBranch);
 
+      // An empty table is not a finished backfill. It is far more often a cache
+      // whose conversations have not been replayed yet (a fresh or rebuilding
+      // cache) than a vault with no chats at all. Recording 'completed' here
+      // used to block history from ever being indexed: every later start saw
+      // the completed row and returned before looking at a single
+      // conversation. Leave the state as it is and look again next time.
       if (nonBranchConversations.length === 0) {
-        await this.updateBackfillState({
-          status: 'completed',
-          totalConversations: 0,
-          processedConversations: 0,
-          lastProcessedConversationId: null,
-        });
         return { total: 0, processed: 0 };
       }
 
@@ -161,6 +205,7 @@ export class ConversationIndexer {
       }
 
       const totalCount = nonBranchConversations.length;
+      checkpointTotal = totalCount;
 
       // Nothing remaining to process
       if (startIndex >= totalCount) {
@@ -209,18 +254,22 @@ export class ConversationIndexer {
 
         processedSoFar++;
         lastProcessedId = conv.id;
+        checkpointId = lastProcessedId;
+        checkpointProcessed = processedSoFar;
+        saveCadence.recordItem();
 
         this.onProgress({ totalConversations: totalCount, processedConversations: processedSoFar });
 
-        // Persist progress periodically
-        if (processedSoFar % this.saveInterval === 0) {
+        // Persist progress periodically, on a cadence that scales with the
+        // size of the database rather than a flat count of conversations.
+        if (saveCadence.shouldSave()) {
           await this.updateBackfillState({
             status: 'running',
             totalConversations: totalCount,
             processedConversations: processedSoFar,
             lastProcessedConversationId: lastProcessedId,
           });
-          await this.db.save();
+          await this.persistCache(saveCadence, 'periodic');
         }
 
         // Yield to main thread periodically
@@ -236,22 +285,139 @@ export class ConversationIndexer {
         processedConversations: processedSoFar,
         lastProcessedConversationId: lastProcessedId,
       });
-      await this.db.save();
+      // Non-fatal: the backfill did its work, and a snapshot that could not be
+      // written is a warning, not a reason to declare the run an error and
+      // throw away what it reached.
+      await this.persistCache(saveCadence, 'final');
 
       return { total: totalCount, processed: processedSoFar };
 
     } catch (error: unknown) {
       console.error('[ConversationIndexer] Conversation backfill failed:', error);
+      // Record the error WITHOUT touching the checkpoint. Whatever threw, the
+      // conversations already embedded are already embedded, and the next run
+      // must resume after them rather than start again from the top.
       await this.updateBackfillState({
         status: 'error',
-        totalConversations: 0,
-        processedConversations: 0,
-        lastProcessedConversationId: null,
+        totalConversations: checkpointTotal,
+        processedConversations: checkpointProcessed,
+        lastProcessedConversationId: checkpointId,
         errorMessage: error instanceof Error ? error.message : String(error),
       });
-      return { total: 0, processed: 0 };
+      return { total: checkpointTotal, processed: checkpointProcessed };
     } finally {
       this.isRunning = false;
+    }
+  }
+
+  /**
+   * Index the conversations a completed backfill never saw.
+   *
+   * Candidates are non-branch conversations that have at least one message
+   * and no row at all in conversation_embedding_metadata. That is one indexed
+   * anti-join, so a start with nothing to do costs a single query and writes
+   * nothing. Embedding stays idempotent per QA pair, so a conversation the
+   * live watcher already covered in part is never re-embedded at full cost.
+   *
+   * Resuming needs no checkpoint: a conversation that was indexed before an
+   * interruption has rows and drops out of the next run's anti-join. A
+   * conversation that yields no QA pairs (a question with no reply yet) stays
+   * a candidate, which costs one message read per start and no embedding.
+   */
+  private async catchUp(
+    existingState: BackfillStateRow,
+    saveCadence: SaveCadence,
+    yieldInterval: number
+  ): Promise<{ total: number; processed: number }> {
+    const missing = await this.db.query<ConversationRow>(
+      `SELECT c.id, c.metadataJson, c.workspaceId, c.sessionId
+       FROM conversations c
+       WHERE NOT EXISTS (
+               SELECT 1 FROM conversation_embedding_metadata m
+               WHERE m.conversationId = c.id
+             )
+         AND EXISTS (
+               SELECT 1 FROM messages msg
+               WHERE msg.conversationId = c.id
+             )
+       ORDER BY c.created DESC`
+    );
+    const candidates = missing.filter(isNotBranch);
+    if (candidates.length === 0) {
+      return { total: 0, processed: 0 };
+    }
+
+    this.isRunning = true;
+    const total = candidates.length;
+    let processed = 0;
+    this.onProgress({ totalConversations: total, processedConversations: 0 });
+
+    for (let i = 0; i < total; i++) {
+      if (this.abortSignal?.aborted) {
+        break;
+      }
+      const conv = candidates[i];
+      try {
+        await this.backfillConversation(
+          conv.id,
+          conv.workspaceId ?? undefined,
+          conv.sessionId ?? undefined
+        );
+      } catch (error) {
+        console.error(
+          `[ConversationIndexer] Failed to backfill conversation ${conv.id}:`,
+          error
+        );
+      }
+      processed++;
+      saveCadence.recordItem();
+      this.onProgress({ totalConversations: total, processedConversations: processed });
+
+      if (saveCadence.shouldSave()) {
+        await this.persistCache(saveCadence, 'periodic');
+      }
+      if (i > 0 && i % yieldInterval === 0) {
+        await new Promise(r => window.setTimeout(r, 0));
+      }
+    }
+
+    // The row stays 'completed' and keeps its checkpoint; only the counts
+    // move, so they describe how much history the backfill has covered.
+    await this.updateBackfillState({
+      status: 'completed',
+      totalConversations: (existingState.totalConversations ?? 0) + processed,
+      processedConversations: (existingState.processedConversations ?? 0) + processed,
+      lastProcessedConversationId: existingState.lastProcessedConversationId,
+    });
+    await this.persistCache(saveCadence, 'final');
+
+    return { total, processed };
+  }
+
+  /**
+   * Write a cache snapshot. Never throws, and names persistence and a byte
+   * count when it fails. Same contract as IndexingQueue.persistCache.
+   *
+   * Never throwing is load-bearing here beyond the message: a throw out of
+   * this call reaches the outer catch, and the outer catch writes the backfill
+   * state. That path is exactly how a failed save used to cost a full
+   * re-embed of every conversation.
+   */
+  private async persistCache(cadence: SaveCadence, stage: CacheSaveStage): Promise<void> {
+    try {
+      await this.db.save();
+      // Only here, and only on the path where save() returned without
+      // throwing. This is what clears the data-at-risk ceiling, and a
+      // save that threw has cleared nothing.
+      cadence.markSaveSuccess();
+    } catch (error) {
+      cadence.markSaveFailure(error);
+      console.error(
+        describeCacheSaveFailure('ConversationIndexer', stage, readCacheSizeBytes(this.db)),
+        error
+      );
+    } finally {
+      cadence.markSaveAttempt();
     }
   }
 

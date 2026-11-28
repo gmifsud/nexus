@@ -12,40 +12,30 @@
  */
 
 import { ConversationContextBuilder } from '../../chat/ConversationContextBuilder';
+import type { GoogleMessage as GoogleContextMessage } from '../../chat/builders/IContextBuilder';
 import { ToolResult } from '../adapters/shared/ToolExecutionUtils';
-import { Tool, ToolCall as AdapterToolCall } from '../adapters/types';
+import { Tool } from '../adapters/types';
+import type { ToolCall as ChatToolCall } from '../../../types/chat/ChatTypes';
 import { shouldPassToolSchemasToProvider } from '../utils/ToolSchemaSupport';
 import { synthesizeToolCallId } from '../utils/toolCallId';
-import { ToolCall as ChatToolCall } from '../../../types/chat/ChatTypes';
+import type { ToolExecutionOrigin } from '../../../types/tools/ToolOperationTypes';
+import { getMessageText, type ConversationMessage, type ToolCallUnion } from './ConversationMessage';
+import { toResponsesInputItems } from '../adapters/shared/OpenAIResponsesInput';
 
-// Union type for tool calls from different sources
-type ToolCallUnion = AdapterToolCall | ChatToolCall;
+// The message type lives in ./ConversationMessage; re-exported so existing
+// imports keep resolving.
+export { getMessageText };
+export type { ConversationMessage, ToolCallUnion };
 
-// Standardized message format for conversation history
-export interface ConversationMessage {
-  role: 'user' | 'assistant' | 'system' | 'tool';
-  content: string;
-  tool_calls?: ToolCallUnion[];
-  /** Required on `role: 'tool'` messages — must match an assistant's tool_calls[i].id */
-  tool_call_id?: string;
-  /**
-   * OpenRouter reasoning detail entries (opaque provider payload).
-   * Must be preserved on tool-continuation turns for Gemini-via-OpenRouter
-   * or the model loses its chain-of-thought between turns.
-   */
-  reasoning_details?: unknown[];
-  /**
-   * Google Gemini thought signature. Must be echoed back on continuation
-   * requests after a tool call; dropping it degrades reasoning silently.
-   */
-  thought_signature?: string;
-  /**
-   * Legacy OpenAI `function` role name field. Some older stored conversations
-   * and some OpenAI-compatible providers still attach this to tool/function
-   * messages; stripping it can break strict schema validation.
-   */
-  name?: string;
-}
+/**
+ * Providers that cannot take a messages array. Their adapters shell out to a
+ * CLI that accepts one prompt string plus a system prompt, so prior turns are
+ * rendered as a text transcript — the only place that fallback survives.
+ */
+export const TEXT_HISTORY_PROVIDERS: ReadonlySet<string> = new Set([
+  'anthropic-claude-code',
+  'google-gemini-cli'
+]);
 
 // Google-specific message format
 export interface GoogleMessage {
@@ -80,6 +70,14 @@ interface OpenAIContinuationItem {
 
 // Internal options type used during streaming orchestration
 export interface GenerateOptionsInternal {
+  /** Text emitted alongside the tool calls in the immediately preceding response. */
+  assistantResponseText?: string;
+  abortSignal?: AbortSignal;
+  temperature?: number;
+  maxTokens?: number;
+  topP?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
   model: string;
   systemPrompt?: string;
   conversationHistory?: GoogleMessage[] | ConversationMessage[] | OpenAIContinuationItem[];
@@ -87,11 +85,15 @@ export interface GenerateOptionsInternal {
   onToolEvent?: (event: 'started' | 'completed', data: unknown) => void;
   onUsageAvailable?: (usage: unknown, cost?: unknown) => void;
   enableThinking?: boolean;
-  thinkingEffort?: 'low' | 'medium' | 'high';
+  webSearch?: boolean;
+  thinkingEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   previousResponseId?: string; // OpenAI Responses API
 }
 
 export interface StreamingOptions {
+  abortSignal?: AbortSignal;
+  /** Pause before the next tool iteration and ask whether to continue. */
+  onToolLimitReached?: (completedIterations: number, abortSignal?: AbortSignal) => Promise<boolean>;
   provider?: string;
   model?: string;
   systemPrompt?: string;
@@ -101,17 +103,22 @@ export interface StreamingOptions {
   sessionId?: string;
   workspaceId?: string;
   conversationId?: string;
+  messageId?: string;
+  turnId?: string;
+  operationOrigin?: ToolExecutionOrigin;
+  operationScopeId?: string;
   temperature?: number;
   maxTokens?: number;
   topP?: number;
   frequencyPenalty?: number;
   presencePenalty?: number;
-  imageProvider?: 'google' | 'openrouter';
+  imageProvider?: 'google' | 'openrouter' | 'openai';
   imageModel?: string;
   transcriptionProvider?: string;
   transcriptionModel?: string;
   enableThinking?: boolean;
-  thinkingEffort?: 'low' | 'medium' | 'high';
+  webSearch?: boolean;
+  thinkingEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   // Responses API (OpenAI/LM Studio): ID from first response, reused for all continuations
   responsesApiId?: string;
   // Callback when responsesApiId is first captured - caller should persist to conversation metadata
@@ -135,7 +142,7 @@ export class ProviderMessageBuilder {
    */
   static extractSystemPrompt(messages: ConversationMessage[], existingSystemPrompt?: string): string | undefined {
     const systemMessages = messages.filter(m => m.role === 'system');
-    const systemContent = systemMessages.map(m => m.content).filter(Boolean).join('\n\n');
+    const systemContent = systemMessages.map(m => getMessageText(m)).filter(Boolean).join('\n\n');
 
     if (existingSystemPrompt && systemContent) {
       return `${existingSystemPrompt}\n\n${systemContent}`;
@@ -154,7 +161,12 @@ export class ProviderMessageBuilder {
   }
 
   /**
-   * Build conversation history string from messages (for text-based providers)
+   * Build conversation history string from messages.
+   *
+   * Only for TEXT_HISTORY_PROVIDERS — the CLI transports take a prompt string
+   * and a system prompt and keep their own session state. Every API-backed
+   * provider gets structured turns via `conversationHistory` instead; a text
+   * transcript there loses tool arguments, thinking and cache hits.
    */
   buildConversationHistory(messages: ConversationMessage[]): string {
     if (messages.length <= 1) {
@@ -162,7 +174,7 @@ export class ProviderMessageBuilder {
     }
 
     return messages.slice(0, -1).map((msg: ConversationMessage) => {
-      if (msg.role === 'user') return `User: ${msg.content}`;
+      if (msg.role === 'user') return `User: ${getMessageText(msg)}`;
       if (msg.role === 'assistant') {
         if (msg.tool_calls && msg.tool_calls.length > 0) {
           return `Assistant: [Calling tools: ${msg.tool_calls.map((tc) => {
@@ -174,10 +186,10 @@ export class ProviderMessageBuilder {
             return tc.function?.name || 'unknown';
           }).join(', ')}]`;
         }
-        return `Assistant: ${msg.content}`;
+        return `Assistant: ${getMessageText(msg)}`;
       }
-      if (msg.role === 'tool') return `Tool Result: ${msg.content}`;
-      if (msg.role === 'system') return `System: ${msg.content}`;
+      if (msg.role === 'tool') return `Tool Result: ${getMessageText(msg)}`;
+      if (msg.role === 'system') return `System: ${getMessageText(msg)}`;
       return '';
     }).filter(Boolean).join('\n');
   }
@@ -194,6 +206,17 @@ export class ProviderMessageBuilder {
     generateOptions: GenerateOptionsInternal,
     options?: StreamingOptions
   ): GenerateOptionsInternal {
+    if (provider.startsWith('openai-compatible-')) {
+      // The endpoint owns no conversation state. Replay the actual prior request
+      // and append this response once, including prose accompanying its calls.
+      const history = (generateOptions.conversationHistory ?? []) as ConversationMessage[];
+      const conversationHistory = ConversationContextBuilder.appendToolExecution(
+        provider, toolCalls, toolResults, history
+      ) as ConversationMessage[];
+      const assistant = conversationHistory[conversationHistory.length - toolResults.length - 1];
+      if (assistant?.role === 'assistant') assistant.content = generateOptions.assistantResponseText ?? '';
+      return { ...generateOptions, conversationHistory, assistantResponseText: undefined };
+    }
     // Check if this is an Anthropic model (direct only)
     // Note: OpenRouter always uses OpenAI format, even for Anthropic models
     const isAnthropicModel = provider === 'anthropic';
@@ -203,35 +226,32 @@ export class ProviderMessageBuilder {
     const isGoogleModel = provider === 'google';
 
     if (isAnthropicModel) {
-      // Build proper Anthropic messages with tool_use and tool_result blocks
-      const conversationHistory = ConversationContextBuilder.buildToolContinuation(
-        'anthropic',
-        userPrompt,
-        toolCalls,
-        toolResults,
-        previousMessages,
-        generateOptions.systemPrompt
-      ) as ConversationMessage[];
+      // Append to the actual prior request. Rebuilding from previousMessages
+      // moves the original user prompt between recursive tool rounds, splitting
+      // the assistant turn and orphaning delayed native web-search results.
+      const history = generateOptions.conversationHistory as ConversationMessage[] | undefined;
+      const conversationHistory = (history?.length
+        ? ConversationContextBuilder.appendToolExecution('anthropic', toolCalls, toolResults, history)
+        : ConversationContextBuilder.buildToolContinuation(
+          'anthropic', userPrompt, toolCalls, toolResults, previousMessages, generateOptions.systemPrompt
+        )) as ConversationMessage[];
 
-      // IMPORTANT: Disable thinking for tool continuations
-      // Anthropic requires assistant messages to start with a thinking block when thinking is enabled,
-      // but we don't have access to the original thinking content here.
+      // Keep thinking enabled. AnthropicContextBuilder replays the exact signed
+      // thinking/redacted_thinking blocks captured on the tool calls.
       return {
         ...generateOptions,
         conversationHistory,
-        systemPrompt: generateOptions.systemPrompt,
-        enableThinking: false // Disable thinking for tool continuations
+        systemPrompt: generateOptions.systemPrompt
       };
     } else if (isGoogleModel) {
-      // Build proper Google/Gemini conversation history with functionCall and functionResponse
-      const conversationHistory = ConversationContextBuilder.buildToolContinuation(
-        'google',
-        userPrompt,
-        toolCalls,
-        toolResults,
-        previousMessages,
-        generateOptions.systemPrompt
-      ) as GoogleMessage[];
+      // The prior request includes the current user turn and signed tool parts.
+      // The legacy previousMessages accumulator omits that user turn.
+      const history = generateOptions.conversationHistory as GoogleContextMessage[] | undefined;
+      const conversationHistory = (history?.length
+        ? ConversationContextBuilder.appendToolExecution('google', toolCalls, toolResults, history)
+        : ConversationContextBuilder.buildToolContinuation(
+          'google', userPrompt, toolCalls, toolResults, previousMessages, generateOptions.systemPrompt
+        )) as GoogleMessage[];
 
       return {
         ...generateOptions,
@@ -241,53 +261,13 @@ export class ProviderMessageBuilder {
     } else if (provider === 'openai-codex') {
       // Codex uses stateless Responses API — no previous_response_id.
       // Build a full input array: prior messages + user prompt + function_call + function_call_output items.
-      const inputItems: Array<Record<string, unknown>> = [];
-
-      // Reconstruct prior conversation messages in order. Unlike stateful
-      // OpenAI Responses, Codex requires every prior function_call to still have
-      // its matching function_call_output in the replayed input array.
-      for (const msg of previousMessages) {
-        if (msg.role === 'system') continue; // system prompt goes in instructions
-
-        if (msg.role === 'tool') {
-          if (!msg.tool_call_id) {
-            continue;
-          }
-
-          inputItems.push({
-            type: 'function_call_output',
-            call_id: msg.tool_call_id,
-            output: msg.content || '{}'
-          });
-          continue;
-        }
-
-        // Convert assistant messages with tool_calls to function_call items
-        if (msg.role === 'assistant' && msg.tool_calls && msg.tool_calls.length > 0) {
-          // Add any text content as a regular message first
-          if (msg.content) {
-            inputItems.push({ role: 'assistant', content: msg.content });
-          }
-          for (const tc of msg.tool_calls) {
-            const name = ('name' in tc && tc.name) ? tc.name : tc.function?.name || '';
-            const args = tc.function?.arguments || '{}';
-            inputItems.push({
-              type: 'function_call',
-              call_id: tc.id,
-              name,
-              arguments: args
-            });
-          }
-          continue;
-        }
-
-        inputItems.push({ role: msg.role, content: msg.content });
-      }
-
-      // Add current user prompt
-      if (userPrompt) {
-        inputItems.push({ role: 'user', content: userPrompt });
-      }
+      // Initial options already flatten stored history to Responses input items.
+      // Keep that exact prefix, including prior function_call/output pairs, so
+      // recursive rounds never move the original prompt after tool results.
+      const history = generateOptions.conversationHistory;
+      const inputItems: Array<Record<string, unknown>> = history?.length
+        ? history.map(item => ({ ...item }))
+        : toResponsesInputItems(previousMessages, userPrompt);
 
       // Synthesize ids for any tool calls missing them. Codex/Responses API
       // strictly requires call_id on every function_call and function_call_output.
@@ -351,15 +331,12 @@ export class ProviderMessageBuilder {
     } else if (provider === 'lmstudio') {
       // LM Studio: Send FULL conversation history to ensure AI sees complete context
       // Format depends on model: Nexus uses custom <tool_call> format, others use OpenAI format
-      const conversationHistory = ConversationContextBuilder.buildToolContinuation(
-        'lmstudio',
-        userPrompt,
-        toolCalls,
-        toolResults,
-        previousMessages,
-        generateOptions.systemPrompt,
-        generateOptions.model // Pass model to determine correct format
-      ) as ConversationMessage[];
+      const history = generateOptions.conversationHistory as ConversationMessage[] | undefined;
+      const conversationHistory = (history?.length
+        ? ConversationContextBuilder.appendToolExecution('lmstudio', toolCalls, toolResults, history, generateOptions.model)
+        : ConversationContextBuilder.buildToolContinuation(
+          'lmstudio', userPrompt, toolCalls, toolResults, previousMessages, generateOptions.systemPrompt, generateOptions.model
+        )) as ConversationMessage[];
 
       return {
         ...generateOptions,
@@ -370,14 +347,12 @@ export class ProviderMessageBuilder {
     } else {
       // Other OpenAI-compatible providers (groq, mistral, perplexity, requesty, openrouter)
       // These still use Chat Completions API message arrays
-      const conversationHistory = ConversationContextBuilder.buildToolContinuation(
-        provider,
-        userPrompt,
-        toolCalls,
-        toolResults,
-        previousMessages,
-        generateOptions.systemPrompt
-      ) as ConversationMessage[];
+      const history = generateOptions.conversationHistory as ConversationMessage[] | undefined;
+      const conversationHistory = (history?.length
+        ? ConversationContextBuilder.appendToolExecution(provider, toolCalls, toolResults, history, generateOptions.model)
+        : ConversationContextBuilder.buildToolContinuation(
+          provider, userPrompt, toolCalls, toolResults, previousMessages, generateOptions.systemPrompt, generateOptions.model
+        )) as ConversationMessage[];
 
       return {
         ...generateOptions,
@@ -389,7 +364,11 @@ export class ProviderMessageBuilder {
 
   /**
    * Build initial generate options for a provider
-   * Automatically extracts system messages from the messages array and combines with options.systemPrompt
+   *
+   * Extracts system messages from the messages array and combines them with
+   * options.systemPrompt. Prior turns go to the adapter as structured
+   * `conversationHistory` in the shape the provider's context builder already
+   * produced; the system prompt carries instructions and context only.
    */
   buildInitialOptions(
     provider: string,
@@ -404,49 +383,29 @@ export class ProviderMessageBuilder {
 
     // Get only the latest user message as the actual prompt
     const latestUserMessage = nonSystemMessages[nonSystemMessages.length - 1];
-    const userPrompt = latestUserMessage?.role === 'user' ? latestUserMessage.content : '';
+    const userPrompt = latestUserMessage?.role === 'user' ? getMessageText(latestUserMessage) : '';
 
-    // Check if this is a Google model
-    const isGoogleModel = provider === 'google';
+    const shared: Omit<GenerateOptionsInternal, 'model' | 'systemPrompt'> = {
+      abortSignal: options?.abortSignal,
+      temperature: options?.temperature,
+      maxTokens: options?.maxTokens,
+      topP: options?.topP,
+      frequencyPenalty: options?.frequencyPenalty,
+      presencePenalty: options?.presencePenalty,
+      tools: shouldPassToolSchemasToProvider(provider) ? options?.tools : undefined,
+      onToolEvent: options?.onToolEvent,
+      onUsageAvailable: options?.onUsageAvailable,
+      enableThinking: options?.enableThinking,
+      webSearch: options?.webSearch,
+      thinkingEffort: options?.thinkingEffort
+    };
 
     let generateOptions: GenerateOptionsInternal;
 
-    if (isGoogleModel) {
-      // For Google, build proper conversation history in Google format
-      const googleConversationHistory: GoogleMessage[] = [];
-
-      for (const msg of nonSystemMessages) {
-        if (!msg.content || !msg.content.trim()) {
-          continue;
-        }
-
-        if (msg.role === 'user') {
-          googleConversationHistory.push({
-            role: 'user',
-            parts: [{ text: msg.content }]
-          });
-        } else if (msg.role === 'assistant') {
-          googleConversationHistory.push({
-            role: 'model',
-            parts: [{ text: msg.content }]
-          });
-        }
-      }
-
-      generateOptions = {
-        model,
-        systemPrompt: extractedSystemPrompt,
-        conversationHistory: googleConversationHistory,
-        tools: shouldPassToolSchemasToProvider(provider) ? options?.tools : undefined,
-        onToolEvent: options?.onToolEvent,
-        onUsageAvailable: options?.onUsageAvailable,
-        enableThinking: options?.enableThinking,
-        thinkingEffort: options?.thinkingEffort
-      };
-    } else {
-      // For other providers (OpenAI, Anthropic), use text-based system prompt
+    if (TEXT_HISTORY_PROVIDERS.has(provider)) {
+      // CLI transports: no message array on the wire. Prior turns ride along as
+      // a text transcript in the system prompt and the latest message is the prompt.
       const conversationHistory = this.buildConversationHistory(nonSystemMessages);
-
       const systemPrompt = [
         extractedSystemPrompt || '',
         conversationHistory ? '\n=== Conversation History ===\n' + conversationHistory : ''
@@ -455,15 +414,69 @@ export class ProviderMessageBuilder {
       generateOptions = {
         model,
         systemPrompt: systemPrompt || extractedSystemPrompt,
-        tools: shouldPassToolSchemasToProvider(provider) ? options?.tools : undefined,
-        onToolEvent: options?.onToolEvent,
-        onUsageAvailable: options?.onUsageAvailable,
-        enableThinking: options?.enableThinking,
-        thinkingEffort: options?.thinkingEffort
+        ...shared
+      };
+    } else if (provider === 'openai' || provider === 'openai-codex') {
+      // Responses API: the adapter sends `conversationHistory` verbatim as `input`,
+      // so the latest user message is included as the last item.
+      generateOptions = {
+        model,
+        systemPrompt: extractedSystemPrompt,
+        conversationHistory: toResponsesInputItems(nonSystemMessages),
+        ...shared
+      };
+    } else if (provider === 'google') {
+      // Google adapter uses `conversationHistory` verbatim as `contents`. The
+      // builder emits {role, parts}; anything still in {role, content} form
+      // (e.g. a user message appended after building) is converted here.
+      generateOptions = {
+        model,
+        systemPrompt: extractedSystemPrompt,
+        conversationHistory: nonSystemMessages
+          .map(msg => ProviderMessageBuilder.toGoogleMessage(msg))
+          .filter((msg): msg is GoogleMessage => msg !== null),
+        ...shared
+      };
+    } else {
+      // Anthropic and every chat-completions provider consume `conversationHistory`
+      // as their messages array. The last user message is already in it.
+      generateOptions = {
+        model,
+        systemPrompt: extractedSystemPrompt,
+        conversationHistory: nonSystemMessages.length > 0 ? nonSystemMessages : undefined,
+        ...shared
       };
     }
 
     return { generateOptions, userPrompt };
+  }
+
+  /**
+   * Coerce a message to Google's {role, parts} shape. Messages the Google
+   * context builder produced pass through; plain {role, content} messages are
+   * wrapped; tool-role messages without parts cannot be represented and are dropped.
+   */
+  private static toGoogleMessage(msg: ConversationMessage): GoogleMessage | null {
+    if (Array.isArray(msg.parts) && msg.parts.length > 0) {
+      // GoogleContextBuilder already emits Google roles ('model', and 'user'
+      // for function responses — Gemini flash models reject the legacy
+      // 'function' role); map the generic ones in case a caller appended a
+      // plain message with parts.
+      const rawRole = msg.role as string;
+      const role: GoogleMessage['role'] | 'system' =
+        rawRole === 'assistant' ? 'model'
+          : rawRole === 'tool' ? 'user'
+            : rawRole as GoogleMessage['role'] | 'system';
+      if (role === 'system') return null;
+      return { role, parts: msg.parts as GoogleMessagePart[] };
+    }
+
+    const text = getMessageText(msg);
+    if (!text.trim()) return null;
+
+    if (msg.role === 'user') return { role: 'user', parts: [{ text }] };
+    if (msg.role === 'assistant') return { role: 'model', parts: [{ text }] };
+    return null;
   }
 
   /**

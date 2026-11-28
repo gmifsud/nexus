@@ -79,6 +79,7 @@ interface MockElement {
   };
   addClass: MockFn<[string], MockElement>;
   removeClass: MockFn<[string], MockElement>;
+  toggleClass: MockFn<[string, boolean?], MockElement>;
   hasClass: MockFn<[string], boolean>;
   setText: MockFn<[string], MockElement>;
   createEl: MockFn<[string, MockElementOptions?], MockElement>;
@@ -180,6 +181,7 @@ export function createMockAdapter(ready: boolean): MockStorageAdapter {
     deleteState: jest.fn(),
     getState: jest.fn().mockResolvedValue(null),
     getStates: jest.fn().mockResolvedValue({ ...EMPTY_PAGE }),
+    findState: jest.fn().mockResolvedValue(null),
     getConversations: jest.fn().mockResolvedValue({ ...EMPTY_PAGE }),
     getConversation: jest.fn().mockResolvedValue(null),
     getMessages: jest.fn().mockResolvedValue({ ...EMPTY_MSG_PAGE }),
@@ -203,6 +205,17 @@ function createBaseElement(tag: string): MockElement {
       return this;
     }),
     removeClass: jest.fn().mockReturnThis(),
+    toggleClass: jest.fn().mockImplementation(function (this: MockElement, cls: string, force?: boolean) {
+      if (force === false) {
+        this._cls = this._cls.split(/\s+/).filter(candidate => candidate && candidate !== cls).join(' ');
+        return this;
+      }
+
+      if (!this._cls.split(/\s+/).includes(cls)) {
+        this._cls = `${this._cls} ${cls}`.trim();
+      }
+      return this;
+    }),
     hasClass: jest.fn(() => false),
     setText: jest.fn().mockImplementation(function (this: MockElement, text: string) {
       this.textContent = text;

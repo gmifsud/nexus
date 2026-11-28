@@ -1,20 +1,17 @@
 /**
  * ElevenLabsAgent — AI voice generation app.
  *
- * Provides text-to-speech, voice listing, and sound effect generation
+ * Provides voice listing, sound effect generation, and music generation
  * via the ElevenLabs API. Requires an API key from elevenlabs.io.
  */
 
-import { BaseAppAgent, FetchTTSModelsResult } from '../BaseAppAgent';
-import { AppManifest, ElevenLabsModel } from '../../../types/apps/AppTypes';
-import { TextToSpeechTool } from './tools/textToSpeech';
-import { ListVoicesTool } from './tools/listVoices';
-import { SoundEffectsTool } from './tools/soundEffects';
-import { MusicGenerationTool } from './tools/musicGeneration';
+import { BaseAppAgent } from '../BaseAppAgent';
+import { AppManifest } from '../../../types/apps/AppTypes';
 import { CommonResult } from '../../../types';
 import { requestUrl } from 'obsidian';
 
-const DEFAULT_TTS_MODEL = 'eleven_multilingual_v2';
+/** Only used to probe the permission; the request is rejected before anything generates. */
+const TTS_PROBE_MODEL = 'eleven_multilingual_v2';
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -38,7 +35,7 @@ const getStatusCode = (value: unknown): number | undefined => {
 const ELEVENLABS_MANIFEST: AppManifest = {
   id: 'elevenlabs',
   name: 'ElevenLabs',
-  description: 'AI audio generation — text-to-speech, voice listing, sound effects, and music generation',
+  description: 'Adds ElevenLabs speech, music and sound effects to generateAudio, and your voices to listVoices',
   version: '1.0.0',
   author: 'Nexus',
   docsUrl: 'https://elevenlabs.io/docs',
@@ -56,22 +53,14 @@ const ELEVENLABS_MANIFEST: AppManifest = {
       placeholder: 'sk_...',
     },
   ],
-  tools: [
-    { slug: 'textToSpeech', description: 'Convert text to speech audio' },
-    { slug: 'listVoices', description: 'List available voices' },
-    { slug: 'soundEffects', description: 'Generate sound effects from text descriptions' },
-    { slug: 'generateMusic', description: 'Generate music from text prompts describing genre, mood, instruments, and lyrics' },
-  ],
+  // Voice, music and sound effects are generateAudio types; voices are listVoices.
+  tools: [],
 };
 
 export class ElevenLabsAgent extends BaseAppAgent {
   constructor() {
     super(ELEVENLABS_MANIFEST);
 
-    this.registerTool(new TextToSpeechTool(this));
-    this.registerTool(new ListVoicesTool(this));
-    this.registerTool(new SoundEffectsTool(this));
-    this.registerTool(new MusicGenerationTool(this));
   }
 
   /**
@@ -165,7 +154,7 @@ export class ElevenLabsAgent extends BaseAppAgent {
     // Use a dummy voice_id — the request will fail validation but auth check happens first
     const ttsResult = await probeEndpoint(
       'https://api.elevenlabs.io/v1/text-to-speech/dummy_voice_id',
-      { text: '', model_id: 'eleven_monolingual_v1' }
+      { text: '', model_id: TTS_PROBE_MODEL }
     );
 
     const sfxResult = await probeEndpoint(
@@ -228,49 +217,5 @@ export class ElevenLabsAgent extends BaseAppAgent {
         missingPermissions,
       },
     };
-  }
-
-  /**
-   * Fetch TTS-capable models from the ElevenLabs API.
-   * Filters out models that require alpha access.
-   */
-  async fetchTTSModels(): Promise<FetchTTSModelsResult> {
-    if (!this.hasRequiredCredentials()) {
-      return { success: false, error: 'API key not configured' };
-    }
-
-    const apiKey = this.getCredential('apiKey');
-    if (!apiKey) {
-      return { success: false, error: 'API key not configured' };
-    }
-
-    try {
-      const response = await requestUrl({
-        url: 'https://api.elevenlabs.io/v1/models',
-        method: 'GET',
-        headers: { 'xi-api-key': apiKey },
-      });
-
-      const responseJson = response.json as unknown;
-      const allModels = Array.isArray(responseJson) ? responseJson as ElevenLabsModel[] : [];
-      const ttsModels = allModels.filter(
-        m => m.can_do_text_to_speech && !m.requires_alpha_access
-      );
-
-      return { success: true, models: ttsModels };
-    } catch (error: unknown) {
-      const status = getStatusCode(error);
-      return {
-        success: false,
-        error: `Failed to fetch models${status !== undefined ? ` (${status})` : ''}`
-      };
-    }
-  }
-
-  /**
-   * Get the user's selected default TTS model ID, or fall back to eleven_multilingual_v2.
-   */
-  getDefaultModelId(): string {
-    return this.getSetting('defaultTTSModel') || DEFAULT_TTS_MODEL;
   }
 }

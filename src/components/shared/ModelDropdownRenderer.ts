@@ -1,50 +1,19 @@
 /**
  * ModelDropdownRenderer - Shared provider + model dropdown rendering
  *
- * Extracts the duplicated pattern from ChatSettingsRenderer's
- * renderModelSection() and renderAgentModelSection() into a
- * parameterized utility.
+ * Provider and Model rows shared by the chat model (top block) and the
+ * Subagents fold. Each function adds one Setting to a caller-owned
+ * `setting-items` list and returns it.
  */
 
 import { Setting } from 'obsidian';
 import { LLMProviderManager } from '../../services/llm/providers/ProviderManager';
-
-/**
- * Provider display names shared across all model dropdown sections
- */
-const PROVIDER_NAMES: Record<string, string> = {
-  webllm: 'Nexus (Local)',
-  ollama: 'Ollama',
-  lmstudio: 'LM Studio',
-  openai: 'OpenAI',
-  anthropic: 'Anthropic',
-  'anthropic-claude-code': 'Claude Code',
-  google: 'Google AI',
-  'google-gemini-cli': 'Gemini CLI',
-  mistral: 'Mistral AI',
-  groq: 'Groq',
-  deepseek: 'DeepSeek',
-  deepgram: 'Deepgram',
-  assemblyai: 'AssemblyAI',
-  openrouter: 'OpenRouter',
-  requesty: 'Requesty',
-  perplexity: 'Perplexity',
-  'openai-codex': 'ChatGPT',
-  'github-copilot': 'GitHub Copilot'
-};
+import { sortModelsNewestFirst } from '../../utils/modelOrdering';
+import { PROVIDER_NAMES } from '../../services/llm/providers/providerDisplayNames';
 
 export { PROVIDER_NAMES };
 
 export interface ModelDropdownConfig {
-  /** Section header text (e.g., "Chat model", "Subagent model") */
-  sectionTitle: string;
-
-  /** Optional description text below the header */
-  description?: {
-    text: string;
-    infoTooltip?: string;
-  };
-
   /** Get the list of enabled providers to show */
   getProviders: () => string[];
 
@@ -63,17 +32,23 @@ export interface ModelDropdownConfig {
   /** Empty-state text for provider dropdown when none available */
   noProvidersText: string;
 
-  /** Whether to show Ollama as a text input instead of dropdown */
-  showOllamaTextInput: boolean;
+  /**
+   * Label of a first, empty-valued Provider option meaning "no model of its
+   * own" (the Subagents fold: "Same as chat"). Selected while no provider is
+   * set, so the dropdown never shows a provider that is not the setting.
+   */
+  inheritOptionText?: string;
 
-  /** Get Ollama model name for text input display */
-  getOllamaModel?: () => string;
+  /** Model row text while no provider is set; defaults to "Select a provider first". */
+  getUnsetModelText?: () => string | undefined;
 
   /** The model option map to populate (maps option key -> { provider, modelId }) */
   modelOptionMap: Map<string, { provider: string; modelId: string }>;
 
   /** The provider manager instance for loading models */
   providerManager: LLMProviderManager;
+  /** Optional configured-instance label; builtins retain their existing labels. */
+  getProviderDisplayName?: (providerId: string) => string | undefined;
 
   /** Whether Codex OAuth is connected (for merging Codex models into OpenAI) */
   isCodexConnected: () => boolean;
@@ -90,11 +65,14 @@ export interface ModelDropdownConfig {
   /** Notify that settings changed */
   notifyChange: () => void;
 
-  /** Trigger a full re-render */
-  reRender: () => void;
+  /**
+   * The user picked a provider or model. The caller redraws only the rows that
+   * depend on the selection; the dropdowns themselves are not rebuilt here.
+   */
+  onSelectionChanged: (kind: 'provider' | 'model') => void;
 
-  /** Called after provider+model dropdowns are rendered, receives the content element */
-  onAfterRender?: (contentEl: HTMLElement) => void;
+  /** Called with the model's display name once the model list has loaded. */
+  onModelNameResolved?: (name: string | undefined) => void;
 }
 
 /**
@@ -105,41 +83,25 @@ function buildModelOptionKey(provider: string, modelId: string): string {
   return `${provider}::${modelId}`;
 }
 
+/** The provider shown in the dropdown: merged sign-in providers appear under their API provider. */
+export function toDisplayProvider(provider: string | undefined): string | undefined {
+  if (provider === 'openai-codex') return 'openai';
+  if (provider === 'anthropic-claude-code') return 'anthropic';
+  if (provider === 'google-gemini-cli') return 'google';
+  return provider;
+}
+
 /**
- * Renders a provider + model dropdown section.
- *
- * Creates the standard section structure:
- *   div.csr-section > div.csr-section-header + div.csr-section-content
- *     Setting(Provider) + Setting(Model)
+ * Adds the Provider row to a settings list (`setting-items`). No section shell,
+ * heading or description; the caller owns the surrounding group.
  */
-export function renderModelDropdownSection(
-  parent: HTMLElement,
-  config: ModelDropdownConfig
-): void {
-  const section = parent.createDiv('csr-section');
-  section.createDiv('csr-section-header').setText(config.sectionTitle);
+export function renderProviderSetting(itemsEl: HTMLElement, config: ModelDropdownConfig): Setting {
+  return renderProviderDropdown(itemsEl, config);
+}
 
-  // Optional description
-  if (config.description) {
-    const desc = section.createDiv('csr-section-desc');
-    const descText = desc.createSpan();
-    descText.setText(config.description.text);
-    if (config.description.infoTooltip) {
-      const infoIcon = desc.createSpan({ cls: 'csr-info-icon' });
-      infoIcon.setText(' \u24D8');
-      infoIcon.setAttribute('aria-label', config.description.infoTooltip);
-      infoIcon.addClass('clickable-icon');
-    }
-  }
-
-  const content = section.createDiv('csr-section-content');
-
-  renderProviderDropdown(content, config);
-  renderModelDropdown(content, config);
-
-  if (config.onAfterRender) {
-    config.onAfterRender(content);
-  }
+/** Adds the Model row (dropdown, loaded asynchronously) to a settings list. */
+export function renderModelSetting(itemsEl: HTMLElement, config: ModelDropdownConfig): Setting {
+  return renderModelDropdown(itemsEl, config);
 }
 
 /**
@@ -148,18 +110,11 @@ export function renderModelDropdownSection(
 function renderProviderDropdown(
   content: HTMLElement,
   config: ModelDropdownConfig
-): void {
+): Setting {
   const providers = config.getProviders();
-  const currentProvider = config.getCurrentProvider();
-  const displayProvider = currentProvider === 'openai-codex'
-    ? 'openai'
-    : currentProvider === 'anthropic-claude-code'
-      ? 'anthropic'
-      : currentProvider === 'google-gemini-cli'
-        ? 'google'
-      : currentProvider;
+  const displayProvider = toDisplayProvider(config.getCurrentProvider());
 
-  new Setting(content)
+  return new Setting(content)
     .setName('Provider')
     .addDropdown(dropdown => {
       if (providers.length === 0) {
@@ -168,12 +123,16 @@ function renderProviderDropdown(
         if (displayProvider && !providers.includes(displayProvider)) {
           dropdown.addOption(
             displayProvider,
-            `${PROVIDER_NAMES[displayProvider] || displayProvider} (Unavailable)`
+            `${config.getProviderDisplayName?.(displayProvider) || PROVIDER_NAMES[displayProvider] || displayProvider} (Unavailable)`
           );
         }
 
+        if (config.inheritOptionText) {
+          dropdown.addOption('', config.inheritOptionText);
+        }
+
         providers.forEach(id => {
-          dropdown.addOption(id, PROVIDER_NAMES[id] || id);
+          dropdown.addOption(id, config.getProviderDisplayName?.(id) || PROVIDER_NAMES[id] || id);
         });
       }
 
@@ -188,7 +147,7 @@ function renderProviderDropdown(
           config.onModelChange(undefined, undefined);
         }
         config.notifyChange();
-        config.reRender();
+        config.onSelectionChanged('provider');
       });
     });
 }
@@ -199,32 +158,14 @@ function renderProviderDropdown(
 function renderModelDropdown(
   content: HTMLElement,
   config: ModelDropdownConfig
-): void {
-  const currentProvider = config.getCurrentProvider();
-  const modelProviderId = currentProvider === 'openai-codex'
-    ? 'openai'
-    : currentProvider === 'anthropic-claude-code'
-      ? 'anthropic'
-      : currentProvider === 'google-gemini-cli'
-        ? 'google'
-      : currentProvider;
+): Setting {
+  const modelProviderId = toDisplayProvider(config.getCurrentProvider());
 
-  // Ollama special case: show text input instead of dropdown
-  if (config.showOllamaTextInput && modelProviderId === 'ollama') {
-    new Setting(content)
-      .setName('Model')
-      .addText(text => text
-        .setValue(config.getOllamaModel?.() || '')
-        .setDisabled(true)
-        .setPlaceholder('Configure in settings'));
-    return;
-  }
-
-  new Setting(content)
+  return new Setting(content)
     .setName('Model')
     .addDropdown(async dropdown => {
       if (!modelProviderId) {
-        dropdown.addOption('', 'Select a provider first');
+        dropdown.addOption('', config.getUnsetModelText?.() || 'Select a provider first');
         return;
       }
 
@@ -253,9 +194,14 @@ function renderModelDropdown(
           const geminiCliModels = await config.providerManager.getModelsForProvider('google-gemini-cli');
           models = [
             ...models,
-            ...geminiCliModels.map(model => ({ ...model, name: `${model.name} (Gemini CLI)` }))
+            ...geminiCliModels.map(model => ({ ...model, name: `${model.name} (Antigravity CLI)` }))
           ];
         }
+
+        // Sorting is presentation-only. The provider's first model remains
+        // the fallback when no selection was saved.
+        const originalFirstModel = models[0];
+        models = sortModelsNewestFirst(models, model => ({ provider: model.provider, id: model.id }));
 
         if (models.length === 0) {
           dropdown.addOption('', 'No models available');
@@ -274,15 +220,19 @@ function renderModelDropdown(
           const exists = selectedOptionKey ? config.modelOptionMap.has(selectedOptionKey) : false;
           if (exists) {
             dropdown.setValue(selectedOptionKey);
+            config.onModelNameResolved?.(models.find(model =>
+              buildModelOptionKey(model.provider, model.id) === selectedOptionKey)?.name);
           } else if (currentProvider && currentModel) {
             dropdown.addOption(selectedOptionKey, `${currentModel} (Unavailable)`);
             dropdown.setValue(selectedOptionKey);
-          } else if (models.length > 0) {
-            const firstOptionKey = buildModelOptionKey(models[0].provider, models[0].id);
+            config.onModelNameResolved?.(currentModel);
+          } else if (originalFirstModel) {
+            const firstOptionKey = buildModelOptionKey(originalFirstModel.provider, originalFirstModel.id);
             const firstEntry = config.modelOptionMap.get(firstOptionKey);
-            config.onModelChange(models[0].id, firstEntry?.provider);
+            config.onModelChange(originalFirstModel.id, firstEntry?.provider);
             config.notifyChange();
             dropdown.setValue(firstOptionKey);
+            config.onModelNameResolved?.(originalFirstModel.name);
           }
         }
 
@@ -292,8 +242,10 @@ function renderModelDropdown(
             entry?.modelId ?? value,
             entry?.provider ?? modelProviderId
           );
+          config.onModelNameResolved?.(models.find(model =>
+            buildModelOptionKey(model.provider, model.id) === value)?.name);
           config.notifyChange();
-          config.reRender();
+          config.onSelectionChanged('model');
         });
       } catch {
         dropdown.addOption('', 'Error loading models');

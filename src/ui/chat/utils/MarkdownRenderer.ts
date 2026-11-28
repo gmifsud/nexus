@@ -50,7 +50,7 @@ export class MarkdownRenderer {
     container.empty();
     
     // Create dedicated content container for streaming-markdown
-    const contentDiv = window.activeDocument.createElement('div');
+    const contentDiv = createDiv();
     contentDiv.className = 'streaming-content';
     container.appendChild(contentDiv);
     
@@ -75,6 +75,22 @@ export class MarkdownRenderer {
       } catch (error) {
         console.error('[MarkdownRenderer] Error writing streaming chunk:', error);
       }
+    }
+  }
+
+  /**
+   * Close a streaming parser without touching the DOM it produced.
+   * Used when a turn interleaves thinking with text: the run that was being
+   * written is sealed so the next run can start below the new thinking block.
+   */
+  static endStreamingParser(streamingState: StreamingState): void {
+    if (!streamingState || !streamingState.parser) {
+      return;
+    }
+    try {
+      smd.parser_end(streamingState.parser);
+    } catch (error) {
+      console.error('[MarkdownRenderer] Error ending streaming parser:', error);
     }
   }
 
@@ -107,7 +123,7 @@ export class MarkdownRenderer {
       }
       
       // Render final content with full Obsidian renderer
-      const finalDiv = window.activeDocument.createElement('div');
+      const finalDiv = createDiv();
       finalDiv.className = 'final-content';
       container.appendChild(finalDiv);
       
@@ -149,7 +165,7 @@ export class MarkdownRenderer {
    * Fallback plain text rendering
    */
   private static renderPlainText(content: string, container: HTMLElement): void {
-    const pre = window.activeDocument.createElement('pre');
+    const pre = createEl('pre');
     pre.className = 'markdown-renderer-plaintext';
     pre.textContent = content;
     container.appendChild(pre);
@@ -159,7 +175,7 @@ export class MarkdownRenderer {
    * Escape HTML for safe display
    */
   private static escapeHtml(text: string): string {
-    const div = window.activeDocument.createElement('div');
+    const div = createDiv();
     div.textContent = text;
     return div.innerHTML;
   }

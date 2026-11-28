@@ -28,9 +28,24 @@ import {
   LinkedNoteInput
 } from '../types';
 import type { IProjectRepository, ProjectMetadata } from '../../../database/repositories/interfaces/IProjectRepository';
-import type { ITaskRepository, TaskMetadata, NoteLink } from '../../../database/repositories/interfaces/ITaskRepository';
+import type {
+  ITaskRepository,
+  TaskMetadata,
+  NoteLink,
+  UpdateTaskData as RepositoryUpdateTaskData
+} from '../../../database/repositories/interfaces/ITaskRepository';
 import { PaginatedResult } from '../../../types/pagination/PaginationTypes';
 import { logger } from '../../../utils/logger';
+import { formatTaskRef, taskRefToIdPrefix } from '../utils/taskRefs';
+import { isMetadataUpdateTriviallyEmpty } from '../../../database/repositories/metadataUpdate';
+
+/**
+ * Page size used when draining a paginated repository query to build a
+ * full-workspace snapshot. Matches BaseRepository's hard cap
+ * (Math.min(pageSize ?? 25, 200)) so each drained page is the largest the
+ * repository will actually return — minimizing the number of round-trips.
+ */
+const SNAPSHOT_PAGE_SIZE = 200;
 
 export interface TaskBoardEventPayload {
   workspaceId: string;
@@ -118,6 +133,36 @@ export class TaskService {
     }
   }
 
+  private async resolveTask(rawTaskId: string): Promise<TaskMetadata | null> {
+    const exact = await this.taskRepo.getById(rawTaskId);
+    if (exact) return exact;
+
+    const prefix = taskRefToIdPrefix(rawTaskId);
+    if (!prefix) return null;
+
+    const matches = await this.taskRepo.getByIdPrefix(prefix);
+    if (matches.length === 1) {
+      return matches[0];
+    }
+    if (matches.length > 1) {
+      throw new Error(`Task reference "${rawTaskId}" is ambiguous. Use a longer reference or the full taskId.`);
+    }
+
+    return null;
+  }
+
+  private async resolveTaskId(rawTaskId: string): Promise<string> {
+    const task = await this.resolveTask(rawTaskId);
+    return task?.id ?? rawTaskId;
+  }
+
+  private withTaskRef<T extends TaskMetadata>(task: T): T & { taskRef: string } {
+    return {
+      ...task,
+      taskRef: formatTaskRef(task.id)
+    };
+  }
+
   // ────────────────────────────────────────────────────────────────
   // Projects
   // ────────────────────────────────────────────────────────────────
@@ -170,6 +215,14 @@ export class TaskService {
       throw new Error(`Project "${projectId}" not found`);
     }
 
+    const metadataTriviallyEmpty = isMetadataUpdateTriviallyEmpty(data);
+    const hasOrdinaryUpdate = data.name !== undefined
+      || data.description !== undefined
+      || data.status !== undefined;
+    if (!hasOrdinaryUpdate && metadataTriviallyEmpty) {
+      return;
+    }
+
     // If renaming, check for duplicate
     if (data.name && data.name !== project.name) {
       const existing = await this.projectRepo.getByName(project.workspaceId, data.name);
@@ -178,10 +231,7 @@ export class TaskService {
       }
     }
 
-    await this.projectRepo.update(projectId, {
-      ...data,
-      updated: Date.now()
-    });
+    await this.projectRepo.update(projectId, data);
 
     this.notifyTaskBoard({
       workspaceId: project.workspaceId,
@@ -200,8 +250,7 @@ export class TaskService {
     }
 
     await this.projectRepo.update(projectId, {
-      status: 'archived',
-      updated: Date.now()
+      status: 'archived'
     });
 
     this.notifyTaskBoard({
@@ -244,14 +293,16 @@ export class TaskService {
     }
 
     // Verify parent task exists if specified
+    let parentTaskId: string | undefined;
     if (data.parentTaskId) {
-      const parent = await this.taskRepo.getById(data.parentTaskId);
+      const parent = await this.resolveTask(data.parentTaskId);
       if (!parent) {
         throw new Error(`Parent task "${data.parentTaskId}" not found`);
       }
       if (parent.projectId !== projectId) {
         throw new Error('Parent task must be in the same project');
       }
+      parentTaskId = parent.id;
     }
 
     const taskId = await this.taskRepo.create({
@@ -259,7 +310,7 @@ export class TaskService {
       workspaceId: project.workspaceId,
       title: data.title,
       description: data.description,
-      parentTaskId: data.parentTaskId,
+      parentTaskId,
       priority: data.priority ?? 'medium',
       dueDate: data.dueDate,
       assignee: data.assignee,
@@ -270,13 +321,14 @@ export class TaskService {
     // Create initial dependency edges
     if (data.dependsOn && data.dependsOn.length > 0) {
       const allEdges = await this.taskRepo.getAllDependencyEdges(projectId);
-      for (const depId of data.dependsOn) {
-        const depTask = await this.taskRepo.getById(depId);
+      for (const rawDepId of data.dependsOn) {
+        const depTask = await this.resolveTask(rawDepId);
         if (!depTask) {
-          throw new Error(`Dependency task "${depId}" not found`);
+          throw new Error(`Dependency task "${rawDepId}" not found`);
         }
+        const depId = depTask.id;
         if (depTask.projectId !== projectId) {
-          throw new Error(`Dependency task "${depId}" is in a different project`);
+          throw new Error(`Dependency task "${rawDepId}" is in a different project`);
         }
         // Validate no cycle (add edge to check list for subsequent checks)
         const isSafe = this.dagService.validateNoCycle(taskId, depId, allEdges);
@@ -312,13 +364,15 @@ export class TaskService {
   async listTasks(projectId: string, options?: TaskListOptions): Promise<PaginatedResult<TaskWithNoteLinks>> {
     await this.ensureQueryReady();
 
+    const parentTaskId = options?.parentTaskId ? await this.resolveTaskId(options.parentTaskId) : undefined;
+
     const result = await this.taskRepo.getByProject(projectId, {
       page: options?.page,
       pageSize: options?.pageSize,
       status: options?.status,
       priority: options?.priority,
       assignee: options?.assignee,
-      parentTaskId: options?.parentTaskId,
+      parentTaskId,
       sortBy: options?.sortBy,
       sortOrder: options?.sortOrder
     });
@@ -349,23 +403,37 @@ export class TaskService {
   async updateTask(taskId: string, data: UpdateTaskData): Promise<void> {
     await this.ensureQueryReady();
 
-    const task = await this.taskRepo.getById(taskId);
+    const task = await this.resolveTask(taskId);
     if (!task) {
       throw new Error(`Task "${taskId}" not found`);
     }
+    taskId = task.id;
 
-    const updateData: Partial<TaskMetadata> & { updated: number } = {
-      ...data,
-      updated: Date.now()
-    };
+    const metadataTriviallyEmpty = isMetadataUpdateTriviallyEmpty(data);
 
-    // Set completedAt when marking done
-    if (data.status === 'done' && task.status !== 'done') {
+    const updateData: RepositoryUpdateTaskData = { ...data };
+
+    // Invariant: completedAt exists iff the (post-update) status is 'done'.
+    // Use null (not undefined) to clear — undefined is dropped by the repository's
+    // "no change" guards and never reaches the JSONL event or SQLite.
+    const effectiveStatus = data.status ?? task.status;
+    if (effectiveStatus === 'done' && task.status !== 'done') {
+      // Newly completed — stamp the timestamp.
       updateData.completedAt = Date.now();
+    } else if (effectiveStatus !== 'done' && task.completedAt != null) {
+      // Re-opened, or a non-done task carrying a stale timestamp — clear it.
+      updateData.completedAt = null;
     }
-    // Clear completedAt if re-opening
-    if (data.status && data.status !== 'done' && task.status === 'done') {
-      updateData.completedAt = undefined;
+
+    const hasOrdinaryUpdate = data.title !== undefined
+      || data.description !== undefined
+      || data.status !== undefined
+      || data.priority !== undefined
+      || data.dueDate !== undefined
+      || data.assignee !== undefined
+      || data.tags !== undefined;
+    if (!hasOrdinaryUpdate && updateData.completedAt === undefined && metadataTriviallyEmpty) {
+      return;
     }
 
     await this.taskRepo.update(taskId, updateData);
@@ -382,12 +450,13 @@ export class TaskService {
   async moveTask(taskId: string, target: { projectId?: string; parentTaskId?: string | null }): Promise<void> {
     await this.ensureQueryReady();
 
-    const task = await this.taskRepo.getById(taskId);
+    const task = await this.resolveTask(taskId);
     if (!task) {
       throw new Error(`Task "${taskId}" not found`);
     }
+    taskId = task.id;
 
-    const updateData: Partial<TaskMetadata> & { updated: number } = { updated: Date.now() };
+    const updateData: RepositoryUpdateTaskData = {};
 
     if (target.projectId && target.projectId !== task.projectId) {
       const newProject = await this.projectRepo.getById(target.projectId);
@@ -406,15 +475,16 @@ export class TaskService {
         // Move to top-level
         updateData.parentTaskId = undefined;
       } else {
-        const parent = await this.taskRepo.getById(target.parentTaskId);
+        const parent = await this.resolveTask(target.parentTaskId);
         if (!parent) {
           throw new Error(`Parent task "${target.parentTaskId}" not found`);
         }
+        const parentTaskId = parent.id;
         // Can't make a task its own parent
-        if (target.parentTaskId === taskId) {
+        if (parentTaskId === taskId) {
           throw new Error('A task cannot be its own parent');
         }
-        updateData.parentTaskId = target.parentTaskId;
+        updateData.parentTaskId = parentTaskId;
       }
     }
 
@@ -432,10 +502,11 @@ export class TaskService {
   async deleteTask(taskId: string): Promise<void> {
     await this.ensureQueryReady();
 
-    const task = await this.taskRepo.getById(taskId);
+    const task = await this.resolveTask(taskId);
     if (!task) {
       throw new Error(`Task "${taskId}" not found`);
     }
+    taskId = task.id;
 
     await this.taskRepo.delete(taskId);
 
@@ -455,11 +526,13 @@ export class TaskService {
   async addDependency(taskId: string, dependsOnTaskId: string): Promise<void> {
     await this.ensureQueryReady();
 
-    const task = await this.taskRepo.getById(taskId);
+    const task = await this.resolveTask(taskId);
     if (!task) throw new Error(`Task "${taskId}" not found`);
+    taskId = task.id;
 
-    const depTask = await this.taskRepo.getById(dependsOnTaskId);
+    const depTask = await this.resolveTask(dependsOnTaskId);
     if (!depTask) throw new Error(`Dependency task "${dependsOnTaskId}" not found`);
+    dependsOnTaskId = depTask.id;
 
     if (task.projectId !== depTask.projectId) {
       throw new Error('Dependencies must be within the same project');
@@ -477,6 +550,8 @@ export class TaskService {
   async removeDependency(taskId: string, dependsOnTaskId: string): Promise<void> {
     await this.ensureQueryReady();
 
+    taskId = await this.resolveTaskId(taskId);
+    dependsOnTaskId = await this.resolveTaskId(dependsOnTaskId);
     await this.taskRepo.removeDependency(taskId, dependsOnTaskId);
   }
 
@@ -558,16 +633,17 @@ export class TaskService {
     }
 
     return rawResult.map(entry => ({
-      task: enrichedById.get(entry.task.id) ?? { ...entry.task, noteLinks: [] },
-      blockedBy: entry.blockedBy.map(b => enrichedById.get(b.id) ?? { ...b, noteLinks: [] })
+      task: enrichedById.get(entry.task.id) ?? { ...this.withTaskRef(entry.task), noteLinks: [] },
+      blockedBy: entry.blockedBy.map(b => enrichedById.get(b.id) ?? { ...this.withTaskRef(b), noteLinks: [] })
     }));
   }
 
   async getDependencyTree(taskId: string): Promise<DependencyTree> {
     await this.ensureQueryReady();
 
-    const task = await this.taskRepo.getById(taskId);
+    const task = await this.resolveTask(taskId);
     if (!task) throw new Error(`Task "${taskId}" not found`);
+    taskId = task.id;
 
     const allTasks = await this.taskRepo.getByProject(task.projectId, { pageSize: 10000 });
     const allEdges = await this.taskRepo.getAllDependencyEdges(task.projectId);
@@ -608,7 +684,7 @@ export class TaskService {
       }, []);
 
     return {
-      task: enrichedById.get(task.id) ?? { ...task, noteLinks: [] },
+      task: enrichedById.get(task.id) ?? { ...this.withTaskRef(task), noteLinks: [] },
       dependencies: mapTaskIds(dependencies),
       dependents: mapTaskIds(dependents)
     };
@@ -621,8 +697,9 @@ export class TaskService {
   async linkNote(taskId: string, notePath: string, linkType: LinkType): Promise<void> {
     await this.ensureQueryReady();
 
-    const task = await this.taskRepo.getById(taskId);
+    const task = await this.resolveTask(taskId);
     if (!task) throw new Error(`Task "${taskId}" not found`);
+    taskId = task.id;
 
     await this.taskRepo.addNoteLink(taskId, notePath, linkType);
 
@@ -638,7 +715,8 @@ export class TaskService {
   async unlinkNote(taskId: string, notePath: string): Promise<void> {
     await this.ensureQueryReady();
 
-    const task = await this.taskRepo.getById(taskId);
+    const task = await this.resolveTask(taskId);
+    taskId = task?.id ?? taskId;
     await this.taskRepo.removeNoteLink(taskId, notePath);
 
     if (task) {
@@ -655,7 +733,8 @@ export class TaskService {
   async getNoteLinks(taskId: string): Promise<NoteLink[]> {
     await this.ensureQueryReady();
 
-    return this.taskRepo.getNoteLinks(taskId);
+    const task = await this.resolveTask(taskId);
+    return this.taskRepo.getNoteLinks(task?.id ?? taskId);
   }
 
   /**
@@ -673,7 +752,7 @@ export class TaskService {
   private async attachNoteLinks(tasks: TaskMetadata[]): Promise<TaskWithNoteLinks[]> {
     const linkArrays = await Promise.all(
       tasks.map(task =>
-        this.getNoteLinks(task.id).catch((error) => {
+        this.taskRepo.getNoteLinks(task.id).catch((error) => {
           // Degrade to [] so one bad task never sinks the whole read, but route the
           // failure through the observability seam so a persistent getNoteLinks failure
           // is distinguishable from a task that genuinely has no links. systemWarn is the
@@ -689,7 +768,7 @@ export class TaskService {
     );
 
     return tasks.map((task, index) => ({
-      ...task,
+      ...this.withTaskRef(task),
       noteLinks: linkArrays[index].map((link): TaskNoteLink => ({
         notePath: link.notePath,
         linkType: link.linkType
@@ -703,6 +782,38 @@ export class TaskService {
     return this.taskRepo.getByLinkedNote(notePath);
   }
 
+  /**
+   * Drain every page of a paginated repository query into a single array.
+   *
+   * The underlying repository hard-caps pageSize at SNAPSHOT_PAGE_SIZE
+   * (BaseRepository.queryPaginated), so a single large-pageSize request
+   * silently returns only the first page while totalItems still reports the
+   * true count — the root cause of issue #272's undercount. This walks
+   * pages sequentially until hasNextPage is false so callers see the whole set.
+   *
+   * @param loadPage - loads a single 0-indexed page
+   * @returns all items across pages plus the repository's reported totalItems
+   */
+  private async collectAllPages<T>(
+    loadPage: (page: number) => Promise<PaginatedResult<T>>
+  ): Promise<{ items: T[]; totalItems: number }> {
+    const items: T[] = [];
+    let page = 0;
+    let totalItems = 0;
+
+    for (;;) {
+      const result = await loadPage(page);
+      if (page === 0) {
+        totalItems = result.totalItems;
+      }
+      items.push(...result.items);
+      if (!result.hasNextPage) {
+        return { items, totalItems };
+      }
+      page += 1;
+    }
+  }
+
   // ────────────────────────────────────────────────────────────────
   // Workspace Summary (for loadWorkspace integration)
   // ────────────────────────────────────────────────────────────────
@@ -711,16 +822,40 @@ export class TaskService {
     await this.ensureQueryReady();
 
     workspaceId = await this.resolveWorkspaceId(workspaceId);
-    const projects = await this.projectRepo.getByWorkspace(workspaceId, { pageSize: 1000 });
-    const allTasks = await this.taskRepo.getByWorkspace(workspaceId, { pageSize: 10000 });
+    // Drain all pages — a single large-pageSize request would clamp to
+    // SNAPSHOT_PAGE_SIZE and silently truncate workspaces with >200 tasks
+    // (issue #272). projectSnapshot.totalItems / taskSnapshot.totalItems
+    // remain the true repository-reported totals.
+    const [projectSnapshot, taskSnapshot] = await Promise.all([
+      this.collectAllPages(page =>
+        this.projectRepo.getByWorkspace(workspaceId, { page, pageSize: SNAPSHOT_PAGE_SIZE })
+      ),
+      this.collectAllPages(page =>
+        this.taskRepo.getByWorkspace(workspaceId, { page, pageSize: SNAPSHOT_PAGE_SIZE })
+      )
+    ]);
+
+    const projects = projectSnapshot.items;
+    const allTasks = taskSnapshot.items;
+
+    // Visible projects exclude archived ones. A task is visible iff it has no
+    // owning project (orphan) OR its owning project is not archived. Filtering
+    // at the TASK level (rather than "if any projects exist, filter; else keep
+    // all") means: when every project is archived, only genuinely orphan tasks
+    // survive — archived-project tasks are never silently counted, and
+    // legitimate projectless tasks are never wrongly hidden (issue #272 MINOR-2).
+    const archivedProjectIds = new Set(
+      projects.filter(project => project.status === 'archived').map(project => project.id)
+    );
+    const visibleTasks = allTasks.filter(task => !archivedProjectIds.has(task.projectId));
 
     // Build project summaries
     const projectItems: ProjectSummary[] = [];
     const taskCountByProject = new Map<string, number>();
-    for (const task of allTasks.items) {
+    for (const task of visibleTasks) {
       taskCountByProject.set(task.projectId, (taskCountByProject.get(task.projectId) ?? 0) + 1);
     }
-    for (const project of projects.items) {
+    for (const project of projects) {
       if (project.status !== 'archived') {
         projectItems.push({
           id: project.id,
@@ -735,7 +870,7 @@ export class TaskService {
     const byStatus: Record<TaskStatus, number> = { todo: 0, in_progress: 0, done: 0, cancelled: 0 };
     let overdue = 0;
     const now = Date.now();
-    for (const task of allTasks.items) {
+    for (const task of visibleTasks) {
       byStatus[task.status] = (byStatus[task.status] ?? 0) + 1;
       if (task.dueDate && task.dueDate < now && task.status !== 'done' && task.status !== 'cancelled') {
         overdue++;
@@ -745,14 +880,14 @@ export class TaskService {
     // Compute next actions in-memory from already-fetched workspace tasks.
     // Fetch edges per active project in parallel (avoids N+1 sequential getNextActions calls
     // that each re-fetched all tasks + edges independently).
-    const activeProjects = projects.items.filter(p => p.status === 'active');
+    const activeProjects = projects.filter(p => p.status === 'active');
     const edgeArrays = await Promise.all(
       activeProjects.map(p => this.taskRepo.getAllDependencyEdges(p.id))
     );
     const allEdges: Edge[] = edgeArrays.flat();
 
     const activeProjectIds = new Set(activeProjects.map(p => p.id));
-    const activeTasks = allTasks.items.filter(t => activeProjectIds.has(t.projectId));
+    const activeTasks = visibleTasks.filter(t => activeProjectIds.has(t.projectId));
     const nodes: TaskNode[] = activeTasks.map(t => ({ id: t.id, status: t.status }));
     const readyNodes = this.dagService.getNextActions(nodes, allEdges);
     const readyIds = new Set(readyNodes.map(n => n.id));
@@ -767,7 +902,7 @@ export class TaskService {
       .slice(0, 5);
 
     // Recently completed (last 5)
-    const completed = allTasks.items
+    const completed = visibleTasks
       .filter(t => t.status === 'done' && t.completedAt)
       .sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))
       .slice(0, 5);
@@ -780,14 +915,22 @@ export class TaskService {
       this.attachNoteLinks(completed)
     ]);
 
+    // INTENTIONAL ASYMMETRY (issue #272, user-confirmed):
+    //  - projects.total stays the TRUE repository count (includes archived
+    //    projects) so any "N projects" header keeps showing the real total.
+    //  - tasks.total becomes the VISIBLE-only count (excludes archived-project
+    //    tasks) so it is consistent with byStatus/nextActions/recentlyCompleted,
+    //    which are all computed from visibleTasks. #272 is specifically a
+    //    task-undercount bug; flipping projects.total to visible-only would be
+    //    an unflagged scope expansion. Documented here + in the PR description.
     return {
       projects: {
-        total: projects.totalItems,
+        total: projectSnapshot.totalItems,
         active: projectItems.filter(p => p.status === 'active').length,
         items: projectItems
       },
       tasks: {
-        total: allTasks.totalItems,
+        total: visibleTasks.length,
         byStatus,
         overdue,
         nextActions: nextActionsWithLinks,

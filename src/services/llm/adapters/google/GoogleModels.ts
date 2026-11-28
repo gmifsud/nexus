@@ -1,20 +1,38 @@
 /**
  * Google Model Specifications
- * Updated May 2026 with Gemini 3.5 models
+ * Updated November 2026 — added Gemini 4 Carbon.
+ *
+ * Gemini 3.6, 3.7 and 3.8 Flash pricing is Google's introductory rate
+ * ($0.75/$3.75 per 1M, cache read $0.075) which holds through December 31,
+ * 2026; it doubles to $1.50/$7.50 (cache read $0.15) on January 1, 2027.
+ * Revisit then. (3.6 was wrongly carried at the post-promo price until
+ * September 2026 — both Google's page and OpenRouter's listing say $0.75.)
+ *
+ * `cacheReadCostPerMillion` is the "context caching" price from
+ * ai.google.dev/gemini-api/docs/pricing (implicit and explicit cache hits are
+ * billed the same). Google bills no cache write per token — only hourly
+ * storage for explicit caches, which the app does not create — so no
+ * `cacheWriteCostPerMillion`.
  */
 
 import { ModelSpec } from '../modelTypes';
 
+export const GOOGLE_ARGON_MODEL = 'gemini-4-argon';
+
 export const GOOGLE_MODELS: ModelSpec[] = [
-  // Gemini 3.1 models
+  // https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-neon (verified 2026-11-19).
   {
     provider: 'google',
-    name: 'Gemini 3.1 Pro Preview',
-    apiName: 'gemini-3.1-pro-preview',
+    name: 'Gemini 4 Neon',
+    apiName: 'gemini-4-neon',
+    releaseDate: '2026-11-18',
     contextWindow: 1048576,
     maxTokens: 65536,
-    inputCostPerMillion: 2.00,
-    outputCostPerMillion: 12.00,
+    inputCostPerMillion: 3,
+    outputCostPerMillion: 15,
+    cacheReadCostPerMillion: 0.15,
+    supportsSamplingParams: false,
+    googleGeneration: { thinkingLevels: ['low', 'medium', 'high', 'xhigh'], maxStreamingTokens: 65536 },
     capabilities: {
       supportsJSON: true,
       supportsImages: true,
@@ -23,14 +41,132 @@ export const GOOGLE_MODELS: ModelSpec[] = [
       supportsThinking: true
     }
   },
+  // https://aistudio.google.com/docs/models/gemini-4-hydrogen; authenticated models.get limits (verified 2026-11-18).
   {
     provider: 'google',
-    name: 'Gemini 3.1 Flash Lite Preview',
-    apiName: 'gemini-3.1-flash-lite-preview',
+    name: 'Gemini 4 Hydrogen',
+    apiName: 'gemini-4-hydrogen',
+    releaseDate: '2026-11-12',
     contextWindow: 1048576,
-    maxTokens: 64000,
-    inputCostPerMillion: 0.25,
-    outputCostPerMillion: 1.50,
+    maxTokens: 65536,
+    inputCostPerMillion: 1.5,
+    outputCostPerMillion: 7.5,
+    cacheReadCostPerMillion: 0.075,
+    supportsSamplingParams: false,
+    googleGeneration: { thinkingLevels: ['low', 'medium', 'high', 'xhigh'], maxStreamingTokens: 65536 },
+    capabilities: {
+      supportsJSON: true,
+      supportsImages: true,
+      supportsFunctions: true,
+      supportsStreaming: true,
+      supportsThinking: true
+    }
+  },
+  // Limits from authenticated models.get; launch pricing from:
+  // https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-carbon-now-available/
+  {
+    provider: 'google',
+    name: 'Gemini 4 Carbon',
+    apiName: 'gemini-4-carbon',
+    googleGeneration: { thinkingLevels: ['low', 'medium', 'high'], maxStreamingTokens: 65536 },
+    releaseDate: '2026-11-10',
+    // Shared input + thinking + output window. The authenticated models.get
+    // listing publishes 32,768 output tokens; streaming permits an explicit
+    // allowance up to 65,536 without the separate long-decode protocol.
+    contextWindow: 1048576,
+    maxTokens: 32768,
+    // https://ai.google.dev/gemini-api/docs/pricing
+    // Introductory rates through November 30, 2026; double to $4/$20/$0.20
+    // (input/output/implicit cache read) on December 1, 2026. Revisit then.
+    inputCostPerMillion: 2,
+    outputCostPerMillion: 10,
+    cacheReadCostPerMillion: 0.1,
+    supportsSamplingParams: false,
+    capabilities: {
+      supportsJSON: true,
+      supportsImages: true,
+      supportsFunctions: true,
+      supportsStreaming: true,
+      supportsThinking: true
+    }
+  },
+
+  {
+    provider: 'google',
+    name: 'Gemini 4 Argon',
+    apiName: GOOGLE_ARGON_MODEL,
+    googleGeneration: { thinkingLevels: ['low', 'medium', 'high'], maxStreamingTokens: 65536 },
+    releaseDate: '2026-10-13',
+    // Shared input + thinking + output window. The authenticated models.get
+    // listing publishes 32,768 output tokens; streaming permits an explicit
+    // allowance up to 65,536 without the separate long-decode protocol.
+    contextWindow: 1048576,
+    maxTokens: 32768,
+    // https://ai.google.dev/gemini-api/docs/pricing
+    // Introductory rates through November 30, 2026; double to $4/$20/$0.20
+    // (input/output/implicit cache read) on December 1, 2026. Revisit then.
+    inputCostPerMillion: 2,
+    outputCostPerMillion: 10,
+    cacheReadCostPerMillion: 0.1,
+    supportsSamplingParams: false,
+    capabilities: {
+      supportsJSON: true,
+      supportsImages: true,
+      supportsFunctions: true,
+      supportsStreaming: true,
+      supportsThinking: true
+    }
+  },
+
+  // Gemini 3.8 models
+  {
+    provider: 'google',
+    name: 'Gemini 3.8 Flash',
+    apiName: 'gemini-3.8-flash',
+    releaseDate: '2026-09-02',
+    contextWindow: 1048576,
+    maxTokens: 65536,
+    inputCostPerMillion: 0.75,
+    outputCostPerMillion: 3.75,
+    cacheReadCostPerMillion: 0.075,
+    capabilities: {
+      supportsJSON: true,
+      supportsImages: true,
+      supportsFunctions: true,
+      supportsStreaming: true,
+      supportsThinking: true
+    }
+  },
+
+  // Gemini 3.7 models
+  {
+    provider: 'google',
+    name: 'Gemini 3.7 Flash',
+    apiName: 'gemini-3.7-flash',
+    contextWindow: 1048576,
+    maxTokens: 65536,
+    inputCostPerMillion: 0.75,
+    outputCostPerMillion: 3.75,
+    cacheReadCostPerMillion: 0.075,
+    capabilities: {
+      supportsJSON: true,
+      supportsImages: true,
+      supportsFunctions: true,
+      supportsStreaming: true,
+      supportsThinking: true
+    }
+  },
+
+  // Gemini 3.6 models
+  {
+    provider: 'google',
+    name: 'Gemini 3.6 Flash',
+    apiName: 'gemini-3.6-flash',
+    contextWindow: 1048576,
+    maxTokens: 65536,
+    inputCostPerMillion: 0.75,
+    outputCostPerMillion: 3.75,
+    cacheReadCostPerMillion: 0.075,
     capabilities: {
       supportsJSON: true,
       supportsImages: true,
@@ -49,6 +185,24 @@ export const GOOGLE_MODELS: ModelSpec[] = [
     maxTokens: 65536,
     inputCostPerMillion: 1.50,
     outputCostPerMillion: 9.00,
+    cacheReadCostPerMillion: 0.15,
+    capabilities: {
+      supportsJSON: true,
+      supportsImages: true,
+      supportsFunctions: true,
+      supportsStreaming: true,
+      supportsThinking: true
+    }
+  },
+  {
+    provider: 'google',
+    name: 'Gemini 3.5 Flash-Lite',
+    apiName: 'gemini-3.5-flash-lite',
+    contextWindow: 1048576,
+    maxTokens: 65536,
+    inputCostPerMillion: 0.30,
+    outputCostPerMillion: 2.50,
+    cacheReadCostPerMillion: 0.03, // not on Google's pricing page; OpenRouter's listing (0.1× input, same as the family)
     capabilities: {
       supportsJSON: true,
       supportsImages: true,
@@ -58,15 +212,16 @@ export const GOOGLE_MODELS: ModelSpec[] = [
     }
   },
 
-  // Gemini 3.0 models
+  // Gemini 3.1 models
   {
     provider: 'google',
-    name: 'Gemini 3.0 Pro Preview',
-    apiName: 'gemini-3-pro-preview',
+    name: 'Gemini 3.1 Pro Preview',
+    apiName: 'gemini-3.1-pro-preview',
     contextWindow: 1048576,
-    maxTokens: 8192,
+    maxTokens: 65536,
     inputCostPerMillion: 2.00,
     outputCostPerMillion: 12.00,
+    cacheReadCostPerMillion: 0.20, // ≤200k-token prompts; >200k is $0.40 (not modelled)
     capabilities: {
       supportsJSON: true,
       supportsImages: true,
@@ -75,55 +230,6 @@ export const GOOGLE_MODELS: ModelSpec[] = [
       supportsThinking: true
     }
   },
-  {
-    provider: 'google',
-    name: 'Gemini 3.0 Flash Preview',
-    apiName: 'gemini-3-flash-preview',
-    contextWindow: 1048576,
-    maxTokens: 65536,
-    inputCostPerMillion: 0.50,
-    outputCostPerMillion: 3.00,
-    capabilities: {
-      supportsJSON: true,
-      supportsImages: true,
-      supportsFunctions: true,
-      supportsStreaming: true,
-      supportsThinking: true
-    }
-  },
-  // Gemini 2.5 models
-  {
-    provider: 'google',
-    name: 'Gemini 2.5 Pro',
-    apiName: 'gemini-2.5-pro',
-    contextWindow: 2000000,
-    maxTokens: 8192,
-    inputCostPerMillion: 1.25,
-    outputCostPerMillion: 10.00,
-    capabilities: {
-      supportsJSON: true,
-      supportsImages: true,
-      supportsFunctions: true,
-      supportsStreaming: true,
-      supportsThinking: true
-    }
-  },
-  {
-    provider: 'google',
-    name: 'Gemini 2.5 Flash',
-    apiName: 'gemini-2.5-flash',
-    contextWindow: 1048576,
-    maxTokens: 65536,
-    inputCostPerMillion: 0.15,
-    outputCostPerMillion: 0.60,
-    capabilities: {
-      supportsJSON: true,
-      supportsImages: true,
-      supportsFunctions: true,
-      supportsStreaming: true,
-      supportsThinking: true  // Updated: 2.5 Flash now supports thinking mode
-    }
-  }
 ];
 
-export const GOOGLE_DEFAULT_MODEL = 'gemini-3-pro-preview';
+export const GOOGLE_DEFAULT_MODEL = 'gemini-3.1-pro-preview';

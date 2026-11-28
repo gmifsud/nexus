@@ -1,8 +1,11 @@
-import { App, TFile } from 'obsidian';
+import { App, TFile, parseYaml } from 'obsidian';
 import { BaseTool } from '../../baseTool';
 import { WriteParams, WriteResult } from '../types';
 import { ContentOperations } from '../utils/ContentOperations';
 import { createErrorMessage } from '../../../utils/errorUtils';
+import { resolveVaultPath, tryResolveVaultPath } from '../../../core/vaultPath';
+import type { VaultPath } from '../../../core/vaultPath';
+import type { ToolMutationIntent } from '../../policy/ToolExecutionPolicy';
 import type { ToolStatusTense } from '../../interfaces/ITool';
 import { labelFileOp, verbs } from '../../utils/toolStatusLabels';
 
@@ -17,7 +20,7 @@ interface YamlParseError {
  * lists, and scalar document roots are rejected because Obsidian properties
  * are map-shaped.
  */
-async function validateFrontmatter(content: string): Promise<string | null> {
+function validateFrontmatter(content: string): string | null {
   const withoutBom = content.replace(/^\uFEFF/, '');
   const match = withoutBom.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
 
@@ -28,8 +31,7 @@ async function validateFrontmatter(content: string): Promise<string | null> {
   const frontmatterBody = match[1];
 
   try {
-    const { parse } = await import('yaml');
-    const parsed: unknown = parse(frontmatterBody);
+    const parsed: unknown = parseYaml(frontmatterBody);
 
     if (parsed === null || parsed === undefined) {
       return null;
@@ -78,6 +80,7 @@ function formatFrontmatterError(error: unknown, frontmatterBody: string): string
  */
 export class WriteTool extends BaseTool<WriteParams, WriteResult> {
   private app: App;
+  private readonly preparedMutationPaths = new WeakMap<WriteParams, VaultPath>();
 
   /**
    * Create a new WriteTool
@@ -96,6 +99,30 @@ export class WriteTool extends BaseTool<WriteParams, WriteResult> {
 
   getStatusLabel(params: Record<string, unknown> | undefined, tense: ToolStatusTense): string | undefined {
     return labelFileOp(verbs('Updating', 'Updated', 'Failed to update'), params, tense);
+  }
+
+  getMutationIntent(params: WriteParams): Promise<ToolMutationIntent> {
+    const path = this.resolveRequestedPath(params.path);
+    this.preparedMutationPaths.set(params, path);
+    const intent: ToolMutationIntent = this.app.vault.getAbstractFileByPath(path)
+      ? { kind: 'modify', path }
+      : { kind: 'create', path };
+    return Promise.resolve(intent);
+  }
+
+  private resolveRequestedPath(rawPath: string): VaultPath {
+    if (typeof rawPath !== 'string' || rawPath.trim() === '') {
+      throw new Error('path must be a non-empty string.');
+    }
+
+    let path = rawPath;
+    if (path === '/' || path === '.') {
+      path = `untitled-${Date.now()}.md`;
+    } else if (path.endsWith('/') || path.endsWith('.')) {
+      const dir = path.endsWith('.') ? '' : path.slice(0, -1);
+      path = dir ? `${dir}/untitled-${Date.now()}.md` : `untitled-${Date.now()}.md`;
+    }
+    return resolveVaultPath(path);
   }
 
   /**
@@ -117,27 +144,25 @@ export class WriteTool extends BaseTool<WriteParams, WriteResult> {
         );
       }
 
-      // Normalize root/dot paths - generate a filename if only directory is specified
-      if (path === '/' || path === '.') {
-        const timestamp = Date.now();
-        path = `untitled-${timestamp}.md`;
-      } else if (path.endsWith('/') || path.endsWith('.')) {
-        const dir = path.endsWith('.') ? '' : path.slice(0, -1);
-        const timestamp = Date.now();
-        path = dir ? `${dir}/untitled-${timestamp}.md` : `untitled-${timestamp}.md`;
-      }
+      // Reuse the exact path prepared for receipt/preimage capture when present.
+      // Otherwise preserve the standalone tool behavior.
+      path = this.preparedMutationPaths.get(params) ?? this.resolveRequestedPath(path);
 
       if (content === undefined || content === null) {
         return this.prepareResult(false, undefined, 'Content is required');
       }
 
-      const frontmatterError = await validateFrontmatter(content);
+      const frontmatterError = validateFrontmatter(content);
       if (frontmatterError) {
         return this.prepareResult(false, undefined, frontmatterError);
       }
 
-      // Normalize path (remove leading slash)
-      const normalizedPath = path.startsWith('/') ? path.slice(1) : path;
+      // Confine to the vault: reject traversal/absolute/home-expansion paths.
+      const resolved = tryResolveVaultPath(path);
+      if (!resolved.ok) {
+        return this.prepareResult(false, undefined, resolved.error);
+      }
+      const normalizedPath = resolved.path;
       const existingFile = this.app.vault.getAbstractFileByPath(normalizedPath);
 
       if (existingFile) {

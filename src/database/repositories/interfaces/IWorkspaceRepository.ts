@@ -61,14 +61,6 @@ export interface IWorkspaceRepository extends IRepository<WorkspaceMetadata> {
   getWorkspaces(options?: QueryOptions): Promise<PaginatedResult<WorkspaceMetadata>>;
 
   /**
-   * Get a workspace by name
-   *
-   * @param name - Workspace name
-   * @returns Workspace metadata or null if not found
-   */
-  getByName(name: string): Promise<WorkspaceMetadata | null>;
-
-  /**
    * Update the last accessed timestamp for a workspace
    *
    * @param id - Workspace ID
@@ -82,4 +74,26 @@ export interface IWorkspaceRepository extends IRepository<WorkspaceMetadata> {
    * @returns Array of matching workspaces
    */
   search(query: string): Promise<WorkspaceMetadata[]>;
+}
+
+/**
+ * `create` was asked for a workspace whose id or name is already taken.
+ *
+ * Thrown BEFORE the `workspace_created` event is appended, so a rejected create
+ * leaves nothing in the event store. The message keeps SQLite's
+ * `UNIQUE constraint failed: workspaces.<column>` wording for callers that
+ * still match on it.
+ */
+export class WorkspaceConflictError extends Error {
+  constructor(
+    readonly column: 'id' | 'name',
+    readonly existingId: string,
+    readonly requestedName: string
+  ) {
+    super(
+      `Workspace ${column === 'id' ? `id "${existingId}"` : `name "${requestedName}"`} already exists `
+      + `(UNIQUE constraint failed: workspaces.${column})`
+    );
+    this.name = 'WorkspaceConflictError';
+  }
 }

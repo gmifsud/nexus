@@ -2,7 +2,7 @@
  * Obsidian view/lifecycle mocks: Modal, Scope, Component, Plugin, Menu.
  */
 
-import { createMockElement, App, EventRef } from './core';
+import { createMockElement, App, EventRef, WorkspaceLeaf } from './core';
 
 // Scope mock
 export class Scope {
@@ -35,6 +35,11 @@ export class Modal {
 
   open(): void {
     this.onOpen();
+  }
+
+  setTitle(title: string): this {
+    (this.titleEl as unknown as { setText?: (text: string) => void }).setText?.(title);
+    return this;
   }
 
   close(): void {
@@ -74,13 +79,28 @@ export class Modal {
 
 // Component mock (base class for UI components like MessageBubble)
 export class Component {
+  private _children = new Set<Component>();
+  addChild<T extends Component>(child: T): T {
+    this._children.add(child);
+    if (this._isLoaded) child.load();
+    return child;
+  }
+  removeChild<T extends Component>(child: T): T {
+    if (this._children.delete(child)) child.unload();
+    return child;
+  }
+
   private _domEvents: Array<{ el: HTMLElement; type: string; handler: EventListenerOrEventListenerObject }> = [];
   private _intervals: Array<ReturnType<typeof setInterval>> = [];
   private _cleanups: Array<() => void> = [];
   private _isLoaded = false;
 
   load(): void {
+    // Like Obsidian: loading twice is a no-op, and children load with the parent.
+    if (this._isLoaded) return;
     this._isLoaded = true;
+    this.onload();
+    for (const child of this._children) child.load();
   }
 
   onload(): void {
@@ -88,6 +108,11 @@ export class Component {
   }
 
   unload(): void {
+    // Like Obsidian: unloading a component that was never loaded does nothing,
+    // so its registered listeners and cleanups stay in place.
+    if (!this._isLoaded) return;
+    for (const child of this._children) child.unload();
+    this._children.clear();
     // Run registered cleanup callbacks (Obsidian's Component.register)
     for (const cb of this._cleanups) {
       try {
@@ -145,6 +170,52 @@ export class Component {
   }
 }
 
+/**
+ * ItemView mock.
+ *
+ * Deliberately minimal: `leaf`, `app`, `containerEl` and the Component
+ * lifecycle it inherits — the only ItemView surface the plugin's views touch.
+ *
+ * `containerEl.children` is left EMPTY on purpose. Real Obsidian puts the
+ * content host at `containerEl.children[1]`, and the plugin reads exactly that.
+ * A test that needs the content host must populate `children` itself, so that
+ * the "no container" early-return is never taken by accident and never
+ * mistaken for the real path.
+ */
+export class ItemView extends Component {
+  leaf: WorkspaceLeaf;
+  app: App;
+  containerEl: HTMLElement;
+  icon = '';
+
+  constructor(leaf: WorkspaceLeaf) {
+    super();
+    this.leaf = leaf;
+    this.app = (leaf as unknown as { app?: App })?.app ?? new App();
+    this.containerEl = createMockElement('div');
+  }
+
+  getViewType(): string {
+    return 'mock-view';
+  }
+
+  getDisplayText(): string {
+    return 'Mock view';
+  }
+
+  getIcon(): string {
+    return this.icon;
+  }
+
+  onOpen(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  onClose(): Promise<void> {
+    return Promise.resolve();
+  }
+}
+
 // Plugin mock
 export class Plugin extends Component {
   app: App;
@@ -182,4 +253,25 @@ export class MenuItem {
   onClick(_callback: () => void): this {
     return this;
   }
+}
+
+/**
+ * MarkdownRenderer mock.
+ *
+ * Only `render` exists, because that is the whole surface the plugin uses (the
+ * `analyze` runner renders a base embed into an off-screen host). It is inert
+ * by default — a test that needs the render to DO something replaces the
+ * implementation with `(MarkdownRenderer.render as jest.Mock).mockImplementation(...)`,
+ * which is how the base-analyze lane drives Obsidian's side of the rendezvous.
+ */
+export class MarkdownRenderer {
+  static render = jest.fn(
+    async (
+      _app: unknown,
+      _markdown: string,
+      _el: unknown,
+      _sourcePath: string,
+      _component: unknown
+    ): Promise<void> => undefined
+  );
 }

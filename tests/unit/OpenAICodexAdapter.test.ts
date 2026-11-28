@@ -7,6 +7,8 @@ jest.mock('../../src/utils/platform', () => ({
 }));
 
 import { OpenAICodexAdapter, CodexOAuthTokens } from '../../src/services/llm/adapters/openai-codex/OpenAICodexAdapter';
+import { createBuiltinProviderDrivers } from '../../src/services/llm/providers/BuiltinProviderDrivers';
+import { providerInstanceId } from '../../src/services/llm/providers/ProviderDriver';
 
 type RequestRecord = {
   url: string;
@@ -34,6 +36,61 @@ describe('OpenAICodexAdapter', () => {
       json: {},
       arrayBuffer: new ArrayBuffer(0)
     }));
+  });
+
+  it.each(['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna'])('omits temperature for %s on the subscription endpoint', async (model) => {
+    const requests: RequestRecord[] = [];
+    __setRequestUrlMock(async (request) => {
+      requests.push(request);
+      return {
+        status: 200, headers: {}, json: {}, arrayBuffer: new ArrayBuffer(0),
+        text: 'data: {"type":"response.completed","response":{"id":"resp_astra"}}\n\n'
+      };
+    });
+    const adapter = new OpenAICodexAdapter(createTokens());
+    for await (const chunk of adapter.generateStreamAsync('hi', { model, temperature: 0.7 })) {
+      void chunk;
+    }
+    expect(JSON.parse(requests[0].body ?? '{}')).not.toHaveProperty('temperature');
+  });
+
+  it.each([
+    ['gpt-6.2-sol', 'max', 'max'],
+    ['gpt-6.2-astra', 'max', 'max'],
+    ['gpt-6.1-sol', 'max', 'max'],
+    ['gpt-5.6-sol', 'max', 'max'],
+    ['gpt-5.2', 'max', 'xhigh']
+  ] as const)('sends %s effort %s as %s through streaming and non-streaming calls', async (model, requested, expected) => {
+    const requests: RequestRecord[] = [];
+    __setRequestUrlMock(async request => {
+      requests.push(request);
+      return {
+        status: 200, headers: {}, json: {}, arrayBuffer: new ArrayBuffer(0),
+        text: 'data: {"type":"response.output_text.delta","delta":"OK"}\n\ndata: {"type":"response.completed","response":{"id":"resp_1"}}\n\n'
+      };
+    });
+    const adapter = new OpenAICodexAdapter(createTokens());
+    for await (const chunk of adapter.generateStreamAsync('hi', {
+      model, enableThinking: true, thinkingEffort: requested
+    })) void chunk;
+    await adapter.generateUncached('hi', { model, enableThinking: true, thinkingEffort: requested });
+    expect(requests).toHaveLength(2);
+    for (const request of requests) {
+      expect(JSON.parse(request.body ?? '{}').reasoning).toEqual({ effort: expected });
+    }
+  });
+
+  it('omits reasoning when thinking is disabled', async () => {
+    const requests: RequestRecord[] = [];
+    __setRequestUrlMock(async request => {
+      requests.push(request);
+      return { status: 200, headers: {}, json: {}, arrayBuffer: new ArrayBuffer(0),
+        text: 'data: {"type":"response.completed","response":{"id":"resp_1"}}\n\n' };
+    });
+    for await (const chunk of new OpenAICodexAdapter(createTokens()).generateStreamAsync('hi', {
+      model: 'gpt-6-sol', enableThinking: false, thinkingEffort: 'max'
+    })) void chunk;
+    expect(JSON.parse(requests[0].body ?? '{}')).not.toHaveProperty('reasoning');
   });
 
   it('refreshes expiring tokens before inference', async () => {
@@ -78,6 +135,111 @@ describe('OpenAICodexAdapter', () => {
     expect(refreshed[0].accessToken).toBe('refreshed-at');
   });
 
+  it('clears only this device\'s tokens when its refresh token is rejected', async () => {
+    const config = {
+      enabled: true,
+      apiKey: 'test-access-token',
+      oauth: {
+        connected: true,
+        providerId: 'openai-codex',
+        connectedAt: Date.now(),
+        refreshToken: 'test-refresh-token' as string | undefined,
+        expiresAt: Date.now() - 1000 as number | undefined,
+        metadata: { accountId: 'acct-test-123' },
+        reconnectRequired: false,
+      },
+    };
+    const onSettingsDirty = jest.fn();
+    const registration = createBuiltinProviderDrivers().find(({ driver }) => driver.kind === 'openai-codex');
+    expect(registration).toBeDefined();
+    const instance = await registration!.driver.createInstance({
+      instanceId: providerInstanceId('openai-codex'),
+      displayName: 'OpenAI Codex',
+      config,
+      onSettingsDirty,
+    });
+    __setRequestUrlMock(async () => ({
+      status: 401,
+      headers: {},
+      text: '{"error":{"code":"invalid_refresh_token"}}',
+      json: { error: { code: 'invalid_refresh_token' } },
+      arrayBuffer: new ArrayBuffer(0),
+    }));
+
+    await expect(async () => {
+      for await (const chunk of instance.adapter.generateStreamAsync('hello')) void chunk;
+    }).rejects.toMatchObject({ code: 'AUTHENTICATION_ERROR' });
+
+    expect(config.apiKey).toBe('');
+    expect(config.oauth.refreshToken).toBe('');
+    // The synced flags stay: other devices hold their own, still-valid tokens.
+    expect(config.oauth).toMatchObject({ connected: true, reconnectRequired: false });
+    expect(onSettingsDirty).toHaveBeenCalledTimes(1);
+    await instance.dispose();
+  });
+
+  it('times refresh from this device\'s access token, not the synced expiry', async () => {
+    const exp = Math.floor((Date.now() + 3600_000) / 1000);
+    const claims = btoa(JSON.stringify({ exp })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const config = {
+      enabled: true,
+      apiKey: `header.${claims}.signature`,
+      oauth: {
+        connected: true,
+        providerId: 'openai-codex',
+        connectedAt: Date.now(),
+        refreshToken: 'test-refresh-token',
+        // Written by another device whose token has already expired.
+        expiresAt: Date.now() - 1000,
+        metadata: { accountId: 'acct-test-123' },
+      },
+    };
+    const registration = createBuiltinProviderDrivers().find(({ driver }) => driver.kind === 'openai-codex');
+    const instance = await registration!.driver.createInstance({
+      instanceId: providerInstanceId('openai-codex'),
+      displayName: 'OpenAI Codex',
+      config,
+    });
+    const seenUrls: string[] = [];
+    __setRequestUrlMock(async (request) => {
+      seenUrls.push(request.url);
+      return {
+        status: 200,
+        headers: {},
+        text: 'data: {"type":"response.completed","response":{"id":"resp_1"}}\n\n',
+        json: {},
+        arrayBuffer: new ArrayBuffer(0),
+      };
+    });
+
+    for await (const chunk of instance.adapter.generateStreamAsync('hello')) void chunk;
+
+    expect(seenUrls.some((url) => url.includes('/oauth/token'))).toBe(false);
+    expect(seenUrls).toHaveLength(1);
+    await instance.dispose();
+  });
+
+  it('keeps the connection after a temporary refresh failure', async () => {
+    const rejected = jest.fn();
+    const adapter = new OpenAICodexAdapter(
+      createTokens({ expiresAt: Date.now() - 1000 }),
+      undefined,
+      rejected,
+    );
+    __setRequestUrlMock(async () => ({
+      status: 503,
+      headers: {},
+      text: 'Service unavailable',
+      json: { error: { code: 'server_error' } },
+      arrayBuffer: new ArrayBuffer(0),
+    }));
+
+    await expect(async () => {
+      for await (const chunk of adapter.generateStreamAsync('hello')) void chunk;
+    }).rejects.toMatchObject({ code: 'AUTHENTICATION_ERROR' });
+    expect(rejected).not.toHaveBeenCalled();
+  });
+
   it('sends codex headers and request body through requestUrl', async () => {
     const requests: RequestRecord[] = [];
     const adapter = new OpenAICodexAdapter(createTokens());
@@ -112,7 +274,7 @@ describe('OpenAICodexAdapter', () => {
 
     expect(request.headers.Authorization).toBe('Bearer test-access-token');
     expect(request.headers['ChatGPT-Account-Id']).toBe('acct-test-123');
-    expect(body.model).toBe('gpt-5.5');
+    expect(body.model).toBe('gpt-5.6-sol');
     expect(body.stream).toBe(true);
     expect(body.tool_choice).toBe('auto');
     expect(body.instructions).toContain('System message');

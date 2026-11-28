@@ -22,6 +22,7 @@ import {
   SearchResult,
   ToolCall
 } from './types';
+import { BRAND_NAME } from '../../../constants/branding';
 import { BaseCache, CacheManager } from '../utils/CacheManager';
 import { LLMCostCalculator } from '../utils/LLMCostCalculator';
 import { TokenUsageExtractor } from '../utils/TokenUsageExtractor';
@@ -33,6 +34,7 @@ import { StreamChunkProcessor } from '../streaming/StreamChunkProcessor';
 import {
   ProviderHttpClient,
   ProviderHttpError,
+  providerErrorDetail,
   ProviderHttpRequest,
   ProviderHttpResponse,
   ProviderStreamRequest
@@ -43,6 +45,10 @@ import {
   SSEParsedUsage,
   SSEStreamOptions
 } from '../streaming/SSEStreamProcessor';
+import { pumpSseEventQueue } from './shared/SseStreamPump';
+import { createProviderStreamError } from '../streaming/streamErrorFrames';
+import { describeProviderHttpFailure } from './shared/ProviderErrorMessages';
+import type { AnthropicThinkingBlock } from '../../../types/llm/ProviderTypes';
 
 // Browser-compatible hash function (djb2 algorithm)
 // Not cryptographically secure but sufficient for cache keys
@@ -86,11 +92,18 @@ interface StreamToolCallAccumulator {
   };
   reasoning_details?: Array<Record<string, unknown>>;
   thought_signature?: string;
+  anthropic_thinking_blocks?: AnthropicThinkingBlock[];
 }
 
 interface JsonLineParseOptions {
   extractChunk: (parsed: SSEParsedEvent) => StreamChunk | null;
   extractDone: (parsed: SSEParsedEvent) => boolean;
+  /**
+   * Same contract as SSEStreamOptions.extractError: a server can report a fatal
+   * error as an ordinary NDJSON line over HTTP 200 (Ollama's `{"error":"..."}`).
+   * Return the message to throw instead of ending the stream with no output.
+   */
+  extractError?: (parsed: SSEParsedEvent) => string | null;
 }
 
 interface ChunkParseOptions {
@@ -99,6 +112,8 @@ interface ChunkParseOptions {
   extractFinishReason: (chunk: Record<string, unknown>) => string | null;
   extractUsage?: (chunk: Record<string, unknown>) => StreamUsageLike | undefined;
   extractReasoning?: (parsed: Record<string, unknown>) => { text: string; complete: boolean } | null;
+  /** See SSEStreamOptions.extractError -- honoured on both branches of processStream. */
+  extractError?: (chunk: Record<string, unknown>) => string | null;
 }
 
 export abstract class BaseAdapter {
@@ -145,14 +160,19 @@ export abstract class BaseAdapter {
     response: Response,
     options: SSEStreamOptions
   ): AsyncGenerator<StreamChunk, void, unknown> {
-    yield* SSEStreamProcessor.processSSEStream(response, options);
+    yield* SSEStreamProcessor.processSSEStream(response, this.withProviderName(options));
   }
 
   protected async* processBufferedSSEText(
     sseText: string,
     options: SSEStreamOptions
   ): AsyncGenerator<StreamChunk, void, unknown> {
-    yield* BufferedSSEStreamProcessor.processSSEText(sseText, options);
+    yield* BufferedSSEStreamProcessor.processSSEText(sseText, this.withProviderName(options));
+  }
+
+  /** Stamp this adapter's provider name onto stream options so a thrown stream error names it. */
+  private withProviderName(options: SSEStreamOptions): SSEStreamOptions {
+    return options.providerName ? options : { ...options, providerName: this.name };
   }
 
   /**
@@ -181,13 +201,16 @@ export abstract class BaseAdapter {
     const { createParser } = await import('eventsource-parser');
 
     const eventQueue: StreamChunk[] = [];
-    let isCompleted = false;
+    const pumpState = { isCompleted: false };
     let usage: SSEParsedUsage | undefined = undefined;
     let metadata: Record<string, unknown> | undefined = undefined;
+    let observedFinishReason: StreamChunk['finishReason'] | undefined;
+    let streamError: string | undefined = undefined;
+    let streamErrorFrame: unknown;
     const toolCallsAccumulator: Map<number, ToolCall> = new Map();
 
     const parser = createParser((event) => {
-      if (event.type === 'reconnect-interval' || isCompleted) return;
+      if (event.type === 'reconnect-interval' || pumpState.isCompleted) return;
 
       if (event.data === '[DONE]') {
         const finalToolCalls = this.getFinalToolCallsFromAccumulator(toolCallsAccumulator, options);
@@ -197,17 +220,37 @@ export abstract class BaseAdapter {
           usage: this.formatStreamUsage(usage),
           toolCalls: finalToolCalls,
           toolCallsReady: finalToolCalls && finalToolCalls.length > 0 ? true : undefined,
-          metadata
+          metadata,
+          finishReason: observedFinishReason
         });
-        isCompleted = true;
+        pumpState.isCompleted = true;
         return;
       }
 
       try {
         const parsed = JSON.parse(event.data) as SSEParsedEvent;
 
+        // A fatal error delivered mid-stream (HTTP 200, then an {"error": {...}} frame).
+        // Record it and stop; we throw after the pump drains so the caller can react
+        // (e.g. LM Studio's draft-model rejection → retry without speculative decoding).
+        if (options.extractError) {
+          const errMsg = options.extractError(parsed);
+          if (errMsg) {
+            streamError = errMsg;
+            streamErrorFrame = parsed;
+            pumpState.isCompleted = true;
+            return;
+          }
+        }
+
         if (options.extractMetadata) {
-          metadata = { ...(metadata || {}), ...(options.extractMetadata(parsed) || {}) };
+          const update = options.extractMetadata(parsed);
+          metadata = { ...(metadata || {}), ...(update || {}) };
+          if (update && Object.keys(update).length > 0) {
+            if (options.yieldMetadataUpdates) {
+              eventQueue.push({ content: '', complete: false, metadata: { ...metadata } });
+            }
+          }
         }
 
         const content = options.extractContent(parsed);
@@ -251,6 +294,9 @@ export abstract class BaseAdapter {
               if (typeof toolCall.thought_signature === 'string') {
                 accumulated.thought_signature = toolCall.thought_signature;
               }
+              if (Array.isArray(toolCall.anthropic_thinking_blocks)) {
+                accumulated.anthropic_thinking_blocks = toolCall.anthropic_thinking_blocks;
+              }
               toolCallsAccumulator.set(index, accumulated);
               shouldYieldToolCalls = options.toolCallThrottling?.initialYield !== false;
             } else {
@@ -272,6 +318,9 @@ export abstract class BaseAdapter {
               if (typeof toolCall.thought_signature === 'string' && !existing.thought_signature) {
                 existing.thought_signature = toolCall.thought_signature;
               }
+              if (Array.isArray(toolCall.anthropic_thinking_blocks) && !existing.anthropic_thinking_blocks) {
+                existing.anthropic_thinking_blocks = toolCall.anthropic_thinking_blocks;
+              }
             }
           }
           if (shouldYieldToolCalls) {
@@ -285,11 +334,22 @@ export abstract class BaseAdapter {
 
         if (options.extractUsage) {
           const extractedUsage = options.extractUsage(parsed);
-          if (extractedUsage) usage = extractedUsage;
+          if (extractedUsage) {
+            usage = extractedUsage;
+            if (options.yieldUsageUpdates) {
+              const snapshot = this.formatStreamUsage(usage);
+              if (snapshot) eventQueue.push({ content: '', complete: false, usage: snapshot });
+            }
+          }
         }
 
         const finishReason = options.extractFinishReason(parsed);
-        if (finishReason === 'stop' || finishReason === 'length' || finishReason === 'tool_calls') {
+        if (finishReason === 'stop' || finishReason === 'length'
+          || finishReason === 'tool_calls' || finishReason === 'content_filter') {
+          observedFinishReason = finishReason;
+        }
+        if (!options.usageArrivesAfterFinish
+          && observedFinishReason && finishReason === observedFinishReason) {
           const finalToolCalls = this.getFinalToolCallsFromAccumulator(toolCallsAccumulator, options);
           eventQueue.push({
             content: '',
@@ -297,9 +357,10 @@ export abstract class BaseAdapter {
             usage: this.formatStreamUsage(usage),
             toolCalls: finalToolCalls,
             toolCallsReady: finalToolCalls && finalToolCalls.length > 0 ? true : undefined,
-            metadata
+            metadata,
+            finishReason: observedFinishReason
           });
-          isCompleted = true;
+          pumpState.isCompleted = true;
         }
       } catch (parseError) {
         if (options.onParseError) {
@@ -309,49 +370,28 @@ export abstract class BaseAdapter {
     });
 
     // Read from the Node.js stream and feed to the SSE parser
-    try {
-      for await (const chunk of nodeStream as AsyncIterable<Buffer>) {
-        if (isCompleted) break;
+    yield* pumpSseEventQueue(nodeStream, (text) => parser.feed(text), eventQueue, pumpState, {
+      buildFinalChunk: () => (streamError
+        // Don't emit a "successful" final chunk when the stream carried a fatal error —
+        // the throw below is the real outcome.
+        ? { content: '', complete: false }
+        : (() => {
+          const finalToolCalls = this.getFinalToolCallsFromAccumulator(toolCallsAccumulator, options);
+          return {
+            content: '',
+            complete: true,
+            usage: this.formatStreamUsage(usage),
+            toolCalls: finalToolCalls,
+            toolCallsReady: finalToolCalls && finalToolCalls.length > 0 ? true : undefined,
+            metadata,
+            finishReason: observedFinishReason
+          };
+        })()),
+      buildErrorChunk: () => ({ content: '', complete: false })
+    });
 
-        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8');
-        parser.feed(text);
-
-        // Yield queued events
-        while (eventQueue.length > 0) {
-          const event = eventQueue.shift();
-          if (!event) {
-            break;
-          }
-          yield event;
-          if (event.complete) {
-            isCompleted = true;
-            break;
-          }
-        }
-      }
-
-      // Yield remaining events after stream ends
-      while (eventQueue.length > 0) {
-        const event = eventQueue.shift();
-        if (event) {
-          yield event;
-        }
-      }
-
-      // If stream ended without a completion event, yield one
-      if (!isCompleted) {
-        yield {
-          content: '',
-          complete: true,
-          usage: this.formatStreamUsage(usage)
-        };
-      }
-    } catch (error) {
-      // If stream was destroyed (abort), yield completion
-      if (!isCompleted) {
-        yield { content: '', complete: true };
-      }
-      throw error;
+    if (streamError) {
+      throw createProviderStreamError(streamError, this.name, streamErrorFrame);
     }
   }
 
@@ -365,6 +405,9 @@ export abstract class BaseAdapter {
   ): AsyncGenerator<StreamChunk, void, unknown> {
     let buffer = '';
     let isCompleted = false;
+    // A fatal error line delivered over HTTP 200; thrown once parsing stops.
+    let streamError: string | undefined = undefined;
+    let streamErrorFrame: unknown;
 
     try {
       for await (const chunk of nodeStream as AsyncIterable<Buffer>) {
@@ -382,6 +425,15 @@ export abstract class BaseAdapter {
 
           try {
             const parsed = JSON.parse(line) as SSEParsedEvent;
+            if (options.extractError) {
+              const errorMessage = options.extractError(parsed);
+              if (errorMessage) {
+                streamError = errorMessage;
+                streamErrorFrame = parsed;
+                isCompleted = true;
+                break;
+              }
+            }
             if (options.extractDone(parsed)) {
               isCompleted = true;
               const streamChunk = options.extractChunk(parsed);
@@ -397,7 +449,8 @@ export abstract class BaseAdapter {
         }
       }
 
-      if (!isCompleted) {
+      // Never claim success when the stream carried a fatal error line.
+      if (!isCompleted && !streamError) {
         yield { content: '', complete: true };
       }
     } catch (error) {
@@ -405,6 +458,10 @@ export abstract class BaseAdapter {
         yield { content: '', complete: true };
       }
       throw error;
+    }
+
+    if (streamError) {
+      throw createProviderStreamError(streamError, this.name, streamErrorFrame);
     }
   }
 
@@ -418,11 +475,7 @@ export abstract class BaseAdapter {
 
   private formatStreamUsage(usage: StreamUsageLike | undefined): StreamChunk['usage'] {
     if (!usage) return undefined;
-    return {
-      promptTokens: usage.prompt_tokens || usage.promptTokenCount || usage.promptTokens || usage.input_tokens || 0,
-      completionTokens: usage.completion_tokens || usage.completionTokenCount || usage.completionTokens || usage.output_tokens || 0,
-      totalTokens: usage.total_tokens || usage.totalTokenCount || usage.totalTokens || 0
-    };
+    return TokenUsageExtractor.normalize(usage);
   }
 
   /**
@@ -450,6 +503,15 @@ export abstract class BaseAdapter {
       let usage: StreamUsageLike | undefined = undefined;
 
       for await (const chunk of stream as AsyncIterable<unknown>) {
+        // A fatal error can arrive as an ordinary chunk over a successful request.
+        // Throw immediately: there is no queue to drain on this path.
+        if (options.extractError) {
+          const errorMessage = options.extractError(chunk as Record<string, unknown>);
+          if (errorMessage) {
+            throw createProviderStreamError(errorMessage, this.name, chunk);
+          }
+        }
+
         yield* this.processStreamChunk(chunk, options, toolCallsAccumulator, usage);
 
         // Update usage reference if extracted
@@ -466,11 +528,7 @@ export abstract class BaseAdapter {
         ? Array.from(toolCallsAccumulator.values())
         : undefined;
 
-      const finalUsage = usage ? {
-        promptTokens: usage.prompt_tokens || usage.promptTokens || 0,
-        completionTokens: usage.completion_tokens || usage.completionTokens || 0,
-        totalTokens: usage.total_tokens || usage.totalTokens || 0
-      } : undefined;
+      const finalUsage = usage ? TokenUsageExtractor.normalize(usage) : undefined;
 
       yield {
         content: '',
@@ -512,8 +570,9 @@ export abstract class BaseAdapter {
 
   // Cached generate method
   async generate(prompt: string, options?: GenerateOptions): Promise<LLMResponse> {
-    // Skip cache if explicitly disabled or for streaming
-    if (options?.disableCache) {
+    // Search requests need fresh provider results; a cached ordinary answer can
+    // neither perform the requested search nor report its current citations.
+    if (options?.disableCache || options?.webSearch) {
       return this.generateUncached(prompt, options);
     }
 
@@ -647,7 +706,11 @@ export abstract class BaseAdapter {
   protected buildHeaders(additionalHeaders?: Record<string, string>): Record<string, string> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      'User-Agent': 'Synaptic-Lab-Kit/1.0.0',
+      // Every adapter that calls buildHeaders() advertises this to its provider.
+      // It said 'Synaptic-Lab-Kit/1.0.0' until 2026-08-15 — another project's
+      // name, left behind by the rename. Adapters that must impersonate a
+      // specific client (GithubCopilotAdapter) override it deliberately.
+      'User-Agent': BRAND_NAME,
       ...additionalHeaders
     };
 
@@ -667,7 +730,7 @@ export abstract class BaseAdapter {
     response: ProviderHttpResponse<TJson>,
     message?: string
   ): ProviderHttpResponse<TJson> {
-    return ProviderHttpClient.assertOk(response, message);
+    return ProviderHttpClient.assertOk(response, message, this.name);
   }
 
   /**
@@ -726,7 +789,7 @@ export abstract class BaseAdapter {
         (errorObj?.message as string) ||
         (responseData?.message as string) ||
         error.response.text ||
-        error.message;
+        error.technicalMessage;
 
       let errorCode = 'HTTP_ERROR';
       if (status === 400) errorCode = 'INVALID_REQUEST';
@@ -735,12 +798,7 @@ export abstract class BaseAdapter {
       if (status === 429) errorCode = 'RATE_LIMIT_ERROR';
       if (status >= 500) errorCode = 'SERVER_ERROR';
 
-      throw new LLMProviderError(
-        `${operation} failed: ${message}`,
-        this.name,
-        errorCode,
-        error
-      );
+      throw this.httpFailure(operation, status, message, providerErrorDetail(error.response), errorCode, error);
     }
 
     if (typeof error === 'object' && error !== null && 'response' in error) {
@@ -766,12 +824,8 @@ export abstract class BaseAdapter {
       if (status >= 500) errorCode = 'SERVER_ERROR';
 
       const normalizedError = error instanceof Error ? error : new Error(message || operation);
-      throw new LLMProviderError(
-        `${operation} failed: ${message}`,
-        this.name,
-        errorCode,
-        normalizedError
-      );
+      const detail = providerErrorDetail({ json: null, data: responseError.response.data });
+      throw this.httpFailure(operation, status, message, detail, errorCode, normalizedError);
     }
 
     const fallbackMessage = error instanceof Error ? error.message : String(error);
@@ -782,6 +836,21 @@ export abstract class BaseAdapter {
       'UNKNOWN_ERROR',
       normalizedError
     );
+  }
+
+  /** A provider HTTP failure worded for people, with the raw explanation kept for logs. */
+  private httpFailure(
+    operation: string,
+    status: number,
+    rawMessage: string | undefined,
+    detail: string,
+    errorCode: string,
+    cause: Error
+  ): LLMProviderError {
+    const error = new LLMProviderError(describeProviderHttpFailure(this.name, status, detail), this.name, errorCode, cause);
+    error.technicalMessage = `${operation} failed: ${rawMessage}`;
+    error.httpStatus = status;
+    return error;
   }
 
   protected validateSchema(data: unknown, schema: JsonObject): boolean {
@@ -810,13 +879,6 @@ export abstract class BaseAdapter {
     return LLMCostCalculator.calculateCost(usage, model, modelPricing);
   }
 
-  /**
-   * Get caching discount multiplier for a model
-   * Delegates to LLMCostCalculator
-   */
-  protected getCachingDiscount(model: string): number {
-    return LLMCostCalculator.getCachingDiscount(model);
-  }
 
   protected async buildLLMResponse(
     content: string,

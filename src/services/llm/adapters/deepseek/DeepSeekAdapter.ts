@@ -31,12 +31,21 @@ import {
   TokenUsage
 } from '../types';
 import type { SSEToolCall } from '../../streaming/SSEStreamProcessor';
+import { extractStreamErrorMessage } from '../../streaming/streamErrorFrames';
 import {
   DEEPSEEK_MODELS,
   DEEPSEEK_DEFAULT_MODEL,
   isDeepSeekThinkingModel,
   resolveDeepSeekApiModel
 } from './DeepSeekModels';
+import {
+  buildBearerJsonHeaders,
+  mapOpenAiCompatFinishReason,
+  buildMessagesWithConversationHistory,
+  convertFunctionTools
+} from '../shared/OpenAICompatHelpers';
+import { getStaticModelPricing } from '../shared/StaticModelHelpers';
+import { TokenUsageExtractor } from '../../utils/TokenUsageExtractor';
 
 interface DeepSeekChatCompletionUsage {
   prompt_tokens?: number;
@@ -82,8 +91,8 @@ function isDeepSeekChatCompletionResponse(parsed: unknown): parsed is DeepSeekCh
  * 'low' tier; we surface 'high' as the entry point and reserve 'max' for the
  * 'high' setting (which our UI treats as the most aggressive option).
  */
-function mapDeepSeekReasoningEffort(effort: 'low' | 'medium' | 'high'): 'high' | 'max' {
-  return effort === 'high' ? 'max' : 'high';
+function mapDeepSeekReasoningEffort(effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max'): 'high' | 'max' {
+  return effort === 'high' || effort === 'xhigh' || effort === 'max' ? 'max' : 'high';
 }
 
 export class DeepSeekAdapter extends BaseAdapter {
@@ -114,10 +123,7 @@ export class DeepSeekAdapter extends BaseAdapter {
         url: `${this.baseUrl}/chat/completions`,
         operation: 'streaming generation',
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${this.apiKey}`,
-          'Content-Type': 'application/json'
-        },
+        headers: buildBearerJsonHeaders(this.apiKey),
         body: JSON.stringify(requestBody),
         timeoutMs: 120_000
       });
@@ -144,6 +150,9 @@ export class DeepSeekAdapter extends BaseAdapter {
           if (!isDeepSeekChatCompletionResponse(chunk)) return null;
           return chunk.choices[0]?.finish_reason ?? null;
         },
+        // OpenAI-compatible surface: a fatal error arrives over HTTP 200 as
+        // {"error":{"message":"...","type":"...","code":"..."}}.
+        extractError: (chunk) => extractStreamErrorMessage(chunk, 'DeepSeek streaming error'),
         extractUsage: (chunk) => {
           if (!chunk || typeof chunk !== 'object') return undefined;
           const usage = (chunk as unknown as DeepSeekChatCompletionResponse).usage;
@@ -212,14 +221,7 @@ export class DeepSeekAdapter extends BaseAdapter {
   }
 
   getModelPricing(modelId: string): Promise<ModelPricing | null> {
-    const model = DEEPSEEK_MODELS.find(m => m.apiName === modelId);
-    if (!model) return Promise.resolve(null);
-
-    return Promise.resolve({
-      rateInputPerMillion: model.inputCostPerMillion,
-      rateOutputPerMillion: model.outputCostPerMillion,
-      currency: 'USD'
-    });
+    return Promise.resolve(getStaticModelPricing(DEEPSEEK_MODELS, modelId));
   }
 
   private async generateWithChatCompletions(prompt: string, options?: GenerateOptions): Promise<LLMResponse> {
@@ -229,10 +231,7 @@ export class DeepSeekAdapter extends BaseAdapter {
       url: `${this.baseUrl}/chat/completions`,
       operation: 'generation',
       method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${this.apiKey}`,
-        'Content-Type': 'application/json'
-      },
+      headers: buildBearerJsonHeaders(this.apiKey),
       body: JSON.stringify(requestBody),
       timeoutMs: 60_000
     });
@@ -322,54 +321,21 @@ export class DeepSeekAdapter extends BaseAdapter {
   }
 
   private convertTools(tools: Tool[]): Array<{ type: 'function'; function: { name: string; description: string; parameters: Record<string, unknown> } }> {
-    return tools.map(tool => {
-      if (tool.type === 'function' && tool.function) {
-        return {
-          type: 'function' as const,
-          function: {
-            name: tool.function.name,
-            description: tool.function.description,
-            parameters: tool.function.parameters
-          }
-        };
-      }
-      throw new Error(`Unsupported tool type: ${tool.type}`);
-    });
+    return convertFunctionTools(tools);
   }
 
   private mapFinishReason(reason: string | null): 'stop' | 'length' | 'tool_calls' | 'content_filter' {
-    if (!reason) return 'stop';
-    const reasonMap: Record<string, 'stop' | 'length' | 'tool_calls' | 'content_filter'> = {
-      stop: 'stop',
-      length: 'length',
-      tool_calls: 'tool_calls',
-      content_filter: 'content_filter'
-    };
-    return reasonMap[reason] || 'stop';
+    return mapOpenAiCompatFinishReason(reason);
   }
 
   protected extractUsage(response: DeepSeekChatCompletionResponse): TokenUsage | undefined {
     const usage = response?.usage;
     if (!usage) return undefined;
-    return {
-      promptTokens: usage.prompt_tokens || 0,
-      completionTokens: usage.completion_tokens || 0,
-      totalTokens: usage.total_tokens || 0,
-      ...(usage.prompt_cache_hit_tokens !== undefined && { cachedTokens: usage.prompt_cache_hit_tokens })
-    };
+    // prompt_cache_hit_tokens → cacheReadTokens via the shared normalizer
+    return TokenUsageExtractor.normalize(usage);
   }
 
   private buildMessagesForRequest(prompt: string, options?: GenerateOptions): DeepSeekChatCompletionMessageParam[] {
-    if (options?.conversationHistory && options.conversationHistory.length > 0) {
-      const messages = options.conversationHistory;
-      if (options.systemPrompt) {
-        const hasSystem = (messages as Array<{ role: string }>).some(m => m.role === 'system');
-        if (!hasSystem) {
-          return [{ role: 'system', content: options.systemPrompt }, ...messages];
-        }
-      }
-      return messages;
-    }
-    return this.buildMessages(prompt, options?.systemPrompt);
+    return buildMessagesWithConversationHistory(prompt, options);
   }
 }

@@ -7,6 +7,8 @@ import { CustomPromptsSettings } from '../mcp/CustomPromptTypes';
 import { LLMProviderSettings } from '../llm/ProviderTypes';
 import { AppsSettings } from '../apps/AppTypes';
 import type { PluginScopedStorageState } from '../../database/migration/PluginScopedStorageCoordinator';
+import type { CoreSkillsSettings, InstructionLibrarySettings } from '../../services/instructions/types';
+import type { RemoteAgentConnection } from '../../services/remoteAgents/types';
 
 // Forward declarations for service types to avoid circular imports
 // Actual types are imported where needed
@@ -22,12 +24,28 @@ export interface MCPStorageSettings {
   maxShardBytes: number;
   /** Root paths from previous configurations, used as legacy read sources on next startup */
   previousRootPaths?: string[];
+  /**
+   * Subfolder under `rootPath` where saved read-aloud audio files are written
+   * (e.g. `<rootPath>/<audioSubfolder>/`). Just a folder name, never a full
+   * path — the root is resolved from `rootPath` so changing the storage root
+   * relocates saved audio. Defaults to `audio`.
+   */
+  audioSubfolder?: string;
 }
+
+/**
+ * The shard cap shipped before 5.22. Sync tools upload the whole active shard
+ * on every append, so each change cost up to this much upload and version
+ * history. No setting exposes the cap, so a stored value equal to this was
+ * never a user choice; the resolver reads it as the current default.
+ */
+export const LEGACY_DEFAULT_MAX_SHARD_BYTES = 4 * 1024 * 1024;
 
 export const DEFAULT_STORAGE_SETTINGS: MCPStorageSettings = {
   schemaVersion: 2,
   rootPath: 'Nexus',
-  maxShardBytes: 4 * 1024 * 1024
+  maxShardBytes: 1024 * 1024,
+  audioSubfolder: 'audio'
 };
 
 /**
@@ -78,7 +96,14 @@ export interface MCPSettings {
   storage?: MCPStorageSettings;
   customPrompts?: CustomPromptsSettings;
   llmProviders?: LLMProviderSettings;
+  remoteAgents?: RemoteAgentConnection[];
   apps?: AppsSettings;
+  instructionLibrary?: InstructionLibrarySettings;
+  skills?: CoreSkillsSettings;
+  // When true, API keys / credentials are stored in Obsidian's device-local
+  // secretStorage and stripped from the synced data.json. Off by default so
+  // keys keep syncing across devices unless the user opts in.
+  secureApiKeyStorage?: boolean;
   // Default selections for chat
   defaultWorkspaceId?: string;
   defaultPromptId?: string;

@@ -82,10 +82,16 @@ export interface DirectToolResult {
 export interface DirectToolExecutionContext {
     sessionId?: string;
     workspaceId?: string;
-    imageProvider?: 'google' | 'openrouter';
+    imageProvider?: 'google' | 'openrouter' | 'openai';
     imageModel?: string;
     transcriptionProvider?: string;
     transcriptionModel?: string;
+    operationOrigin?: import('../../types/tools/ToolOperationTypes').ToolExecutionOrigin;
+    operationScopeId?: string;
+    operationSequence?: number;
+    conversationId?: string;
+    messageId?: string;
+    turnId?: string;
 }
 
 export interface DirectToolExecutorConfig {
@@ -259,7 +265,7 @@ export class DirectToolExecutor {
                 function: {
                     name: tool.name,
                     description: tool.description,
-                    parameters: tool.inputSchema as JSONSchema | undefined
+                    parameters: tool.inputSchema
                 }
             }));
 
@@ -451,6 +457,12 @@ export class DirectToolExecutor {
             };
             return await batchExecutionService.execute(normalizedParams, {
                 batchId,
+                operationId: createNativeToolOperationId(batchId, context),
+                operationOrigin: context?.operationOrigin ?? 'native-chat',
+                operationReplayable: Boolean(batchId),
+                conversationId: context?.conversationId,
+                messageId: context?.messageId,
+                turnId: context?.turnId,
                 observer: onToolEvent
                     ? {
                         onStepStarted: (event) => {
@@ -473,7 +485,7 @@ export class DirectToolExecutor {
                                         name: toolCallId,
                                         arguments: JSON.stringify(event.call.params || {})
                                     },
-                                    parameters: event.call.params as Record<string, unknown> | undefined
+                                    parameters: event.call.params
                                 }
                             });
                         },
@@ -500,7 +512,7 @@ export class DirectToolExecutor {
                                         name: toolCallId,
                                         arguments: JSON.stringify(event.call.params || {})
                                     },
-                                    parameters: event.call.params as Record<string, unknown> | undefined
+                                    parameters: event.call.params
                                 }
                             });
                         }
@@ -542,7 +554,11 @@ export class DirectToolExecutor {
                 try {
                     parameters = JSON.parse(argumentsStr) as Record<string, unknown>;
                 } catch (parseError) {
-                    throw new Error(`Invalid tool arguments: ${parseError instanceof Error ? parseError.message : 'Unknown parsing error'}`);
+                    throw new Error(
+                        `Invalid tool arguments: ${parseError instanceof Error ? parseError.message : 'Unknown parsing error'}. ` +
+                        'This call was not executed. Retry this call with valid JSON arguments. ' +
+                        `Original arguments: ${argumentsStr.slice(0, 2000)}${argumentsStr.length > 2000 ? ' (truncated)' : ''}`
+                    );
                 }
 
                 // Notify tool started
@@ -655,28 +671,28 @@ export class DirectToolExecutor {
     ): Record<string, unknown> {
         return {
             ...params,
-            workspaceId: (params.workspaceId as string | undefined)
+            workspaceId: (params.workspaceId)
                 || context?.workspaceId
                 || 'default',
-            sessionId: (params.sessionId as string | undefined)
+            sessionId: (params.sessionId)
                 || context?.sessionId
                 || `session_${Date.now()}`,
-            memory: (params.memory as string | undefined)
+            memory: (params.memory)
                 || '',
-            goal: (params.goal as string | undefined)
+            goal: (params.goal)
                 || '',
-            constraints: (params.constraints as string | undefined)
+            constraints: (params.constraints)
                 || undefined,
-            imageProvider: (params.imageProvider as DirectToolExecutionContext['imageProvider'] | undefined)
+            imageProvider: (params.imageProvider)
                 || context?.imageProvider
                 || undefined,
-            imageModel: (params.imageModel as string | undefined)
+            imageModel: (params.imageModel)
                 || context?.imageModel
                 || undefined,
-            transcriptionProvider: (params.transcriptionProvider as string | undefined)
+            transcriptionProvider: (params.transcriptionProvider)
                 || context?.transcriptionProvider
                 || undefined,
-            transcriptionModel: (params.transcriptionModel as string | undefined)
+            transcriptionModel: (params.transcriptionModel)
                 || context?.transcriptionModel
                 || undefined
         };
@@ -710,4 +726,17 @@ export class DirectToolExecutor {
     getExecutionManager(): AgentExecutionManager {
         return this.executionManager;
     }
+}
+
+export function createNativeToolOperationId(
+    batchId: string | undefined,
+    context?: DirectToolExecutionContext
+): string | undefined {
+    if (!batchId) return undefined;
+    const scope = context?.operationScopeId
+        ?? context?.turnId
+        ?? context?.messageId
+        ?? context?.conversationId;
+    if (!scope) return batchId;
+    return `${scope}:${context?.operationSequence ?? 0}:${batchId}`;
 }

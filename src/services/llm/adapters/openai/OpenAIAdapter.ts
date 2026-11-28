@@ -7,6 +7,7 @@
  */
 
 import { BaseAdapter } from '../BaseAdapter';
+import { acceptsSamplingParams } from '../shared/SamplingParams';
 import {
   GenerateOptions,
   StreamChunk,
@@ -24,6 +25,15 @@ import { DeepResearchHandler } from './DeepResearchHandler';
 import { WebSearchUtils } from '../../utils/WebSearchUtils';
 import { OPENAI_MODELS } from './OpenAIModels';
 import { ProviderHttpError } from '../shared/ProviderHttpClient';
+import { buildBearerJsonHeaders } from '../shared/OpenAICompatHelpers';
+import { pumpSseEventQueue } from '../shared/SseStreamPump';
+import {
+  createProviderStreamError,
+  extractResponsesApiStreamError
+} from '../../streaming/streamErrorFrames';
+import { getRegistryModelPricing } from '../shared/StaticModelHelpers';
+import { TokenUsageExtractor } from '../../utils/TokenUsageExtractor';
+import { mapOpenAIThinkingEffort } from '../../utils/ThinkingEffortMapper';
 
 interface OpenAIResponsesTool {
   type: string;
@@ -43,20 +53,29 @@ interface OpenAIResponsesUsage {
   input_tokens?: number;
   output_tokens?: number;
   total_tokens?: number;
+  /** Automatic prompt caching: cached prefix tokens (billed at the cache-read rate). */
+  input_tokens_details?: { cached_tokens?: number };
+  output_tokens_details?: { reasoning_tokens?: number };
 }
 
 interface OpenAIResponsesContentPart {
   type?: string;
   text?: string;
+  annotations?: Array<{ type?: string; title?: string; url?: string }>;
 }
 
 interface OpenAIResponsesItem {
   type?: string;
+  action?: { type?: string };
   id?: string;
   call_id?: string;
   name?: string;
   arguments?: string;
   encrypted_content?: string | null;
+  summary?: Array<{
+    type?: string;
+    text?: string;
+  }>;
   content?: OpenAIResponsesContentPart[];
   usage?: OpenAIResponsesUsage;
 }
@@ -72,6 +91,7 @@ interface OpenAIResponsesEvent {
   response?: {
     id?: string;
     usage?: OpenAIResponsesUsage;
+    output?: OpenAIResponsesItem[];
   };
   output_index?: number;
   text?: string;
@@ -137,7 +157,7 @@ export class OpenAIAdapter extends BaseAdapter {
   private deepResearch: DeepResearchHandler;
 
   constructor(apiKey: string) {
-    super(apiKey, 'gpt-5.5');
+    super(apiKey, 'gpt-5.6-sol');
     this.deepResearch = new DeepResearchHandler(this.apiKey, this.baseUrl);
     this.initializeCache();
   }
@@ -228,14 +248,18 @@ export class OpenAIAdapter extends BaseAdapter {
               };
             }
             // Already in Responses API format
-            return tool as OpenAIResponsesTool;
+            return tool;
           });
+        }
+        if (options?.webSearch) {
+          WebSearchUtils.validateWebSearchRequest('openai', true);
+          responseParams.tools = [...(responseParams.tools || []), { type: 'web_search' }];
         }
 
         // Add optional parameters
-        if (options?.temperature !== undefined) responseParams.temperature = options.temperature;
+        if (acceptsSamplingParams(OPENAI_MODELS, model) && options?.temperature !== undefined) responseParams.temperature = options.temperature;
         if (options?.maxTokens !== undefined) responseParams.max_output_tokens = options.maxTokens;
-        if (options?.topP !== undefined) responseParams.top_p = options.topP;
+        if (acceptsSamplingParams(OPENAI_MODELS, model) && options?.topP !== undefined) responseParams.top_p = options.topP;
         if (options?.frequencyPenalty !== undefined) responseParams.frequency_penalty = options.frequencyPenalty;
         if (options?.presencePenalty !== undefined) responseParams.presence_penalty = options.presencePenalty;
 
@@ -243,7 +267,7 @@ export class OpenAIAdapter extends BaseAdapter {
         // This enables chain-of-thought reasoning that streams to the UI
         if (options?.enableThinking && this.supportsReasoning(model)) {
           responseParams.reasoning = {
-            effort: options.thinkingEffort || 'medium',  // Use user-selected effort level
+            effort: mapOpenAIThinkingEffort(options.thinkingEffort || 'medium', model),
             summary: 'auto'    // Can be 'auto', 'concise', or 'detailed'
           };
           // Include encrypted_content for multi-turn conversations
@@ -407,14 +431,16 @@ export class OpenAIAdapter extends BaseAdapter {
     let currentReasoningId: string | null = null;
     let currentReasoningEncryptedContent: string | null = null;
     let isInReasoningPart = false;
-    let isCompleted = false;
+    const pumpState = { isCompleted: false };
+    // Fatal error frame over HTTP 200; thrown after the pump drains.
+    let streamError: string | undefined = undefined;
 
     const eventQueue: StreamChunk[] = [];
 
     const parser = createParser((sseEvent) => {
-      if (sseEvent.type === 'reconnect-interval' || isCompleted) return;
+      if (sseEvent.type === 'reconnect-interval' || pumpState.isCompleted) return;
       if (sseEvent.data === '[DONE]') {
-        isCompleted = true;
+        pumpState.isCompleted = true;
         return;
       }
 
@@ -422,6 +448,16 @@ export class OpenAIAdapter extends BaseAdapter {
       try {
         event = JSON.parse(sseEvent.data) as OpenAIResponsesEvent;
       } catch {
+        return;
+      }
+
+      // The Responses stream reports fatal failures as data frames on an HTTP 200
+      // connection ({"type":"error",...} / {"type":"response.failed",...}). Without
+      // this the stream just ends and the user gets an empty bubble.
+      const errorMessage = extractResponsesApiStreamError(event, 'OpenAI streaming error');
+      if (errorMessage) {
+        streamError = errorMessage;
+        pumpState.isCompleted = true;
         return;
       }
 
@@ -505,6 +541,7 @@ export class OpenAIAdapter extends BaseAdapter {
           break;
 
         case 'response.reasoning_summary_text.delta':
+        case 'response.reasoning_text.delta':
           if (event.delta) {
             eventQueue.push({
               content: '', complete: false, reasoning: event.delta,
@@ -514,6 +551,7 @@ export class OpenAIAdapter extends BaseAdapter {
           break;
 
         case 'response.reasoning_summary_text.done':
+        case 'response.reasoning_text.done':
           if (event.text) {
             eventQueue.push({
               content: '', complete: false, reasoning: '', reasoningComplete: true,
@@ -532,13 +570,14 @@ export class OpenAIAdapter extends BaseAdapter {
         case 'response.done':
         case 'response.completed': {
           if (event.response?.usage) {
-            usage = {
-              promptTokens: event.response.usage.input_tokens || 0,
-              completionTokens: event.response.usage.output_tokens || 0,
-              totalTokens: event.response.usage.total_tokens || 0
-            };
+            usage = TokenUsageExtractor.normalize(event.response.usage);
           }
-          const metadata = currentResponseId ? { responseId: currentResponseId } : undefined;
+          usage = this.withSearchUsage(usage, event.response?.output);
+          const webSearchResults = this.extractResponsesSources(event.response?.output);
+          const metadata = {
+            ...(currentResponseId ? { responseId: currentResponseId } : {}),
+            ...(webSearchResults.length > 0 ? { webSearchResults } : {})
+          };
           const toolCallsArray = Array.from(toolCallsMap.values());
           eventQueue.push({
             content: '', complete: true, usage,
@@ -546,42 +585,27 @@ export class OpenAIAdapter extends BaseAdapter {
             toolCallsReady: toolCallsArray.length > 0,
             metadata
           });
-          isCompleted = true;
+          pumpState.isCompleted = true;
           break;
         }
       }
     });
 
     try {
-      for await (const chunk of nodeStream as AsyncIterable<Buffer>) {
-        if (isCompleted) break;
-        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8');
-        parser.feed(text);
-
-        while (eventQueue.length > 0) {
-          const evt = eventQueue.shift();
-          if (!evt) {
-            break;
-          }
-          yield evt;
-          if (evt.complete) { isCompleted = true; break; }
-        }
-      }
-
-      while (eventQueue.length > 0) {
-        const evt = eventQueue.shift();
-        if (!evt) {
-          continue;
-        }
-        yield evt;
-      }
-
-      if (!isCompleted) {
-        yield { content: '', complete: true, usage };
-      }
+      yield* pumpSseEventQueue(nodeStream, (text) => parser.feed(text), eventQueue, pumpState, {
+        // Never emit a "successful" final chunk when the stream carried a fatal
+        // error frame -- the throw below is the real outcome.
+        buildFinalChunk: () => (streamError
+          ? { content: '', complete: false }
+          : { content: '', complete: true, usage })
+      });
     } catch (error) {
       console.error('[OpenAIAdapter] Error processing Responses API stream:', error);
       throw error;
+    }
+
+    if (streamError) {
+      throw createProviderStreamError(streamError, this.name);
     }
   }
 
@@ -601,13 +625,24 @@ export class OpenAIAdapter extends BaseAdapter {
     if (options?.systemPrompt) {
       responseParams.instructions = options.systemPrompt;
     }
+    if (options?.webSearch) {
+      responseParams.tools = [{ type: 'web_search' }];
+    }
 
     // Add optional parameters
-    if (options?.temperature !== undefined) responseParams.temperature = options.temperature;
+    if (acceptsSamplingParams(OPENAI_MODELS, model) && options?.temperature !== undefined) responseParams.temperature = options.temperature;
     if (options?.maxTokens !== undefined) responseParams.max_output_tokens = options.maxTokens;
-    if (options?.topP !== undefined) responseParams.top_p = options.topP;
+    if (acceptsSamplingParams(OPENAI_MODELS, model) && options?.topP !== undefined) responseParams.top_p = options.topP;
     if (options?.frequencyPenalty !== undefined) responseParams.frequency_penalty = options.frequencyPenalty;
     if (options?.presencePenalty !== undefined) responseParams.presence_penalty = options.presencePenalty;
+
+    if (options?.enableThinking && this.supportsReasoning(model)) {
+      responseParams.reasoning = {
+        effort: mapOpenAIThinkingEffort(options.thinkingEffort || 'medium', model),
+        summary: 'auto'
+      };
+      responseParams.include = ['reasoning.encrypted_content'];
+    }
 
     const response = await this.request<OpenAIResponsesResponse>({
       url: `${this.baseUrl}/responses`,
@@ -630,7 +665,11 @@ export class OpenAIAdapter extends BaseAdapter {
 
     // Extract text content from output array
     let text = '';
+    let thinking = '';
     for (const item of responseJson.output) {
+      if (item.type === 'reasoning' && item.summary) {
+        thinking += item.summary.map(part => part.text || '').join('');
+      }
       if (item.type === 'message' && item.content) {
         for (const content of item.content) {
           if (content.type === 'output_text') {
@@ -640,26 +679,52 @@ export class OpenAIAdapter extends BaseAdapter {
       }
     }
 
-    const usage: TokenUsage | undefined = responseJson.usage ? {
-      promptTokens: responseJson.usage.input_tokens || 0,
-      completionTokens: responseJson.usage.output_tokens || 0,
-      totalTokens: responseJson.usage.total_tokens || 0
-    } : undefined;
+    const usage: TokenUsage | undefined = responseJson.usage
+      ? TokenUsageExtractor.normalize(responseJson.usage)
+      : undefined;
 
     return this.buildLLMResponse(
       text,
       model,
-      usage,
-      { responseId: responseJson.id },
+      this.withSearchUsage(usage, responseJson.output),
+      { responseId: responseJson.id, thinking: thinking || undefined,
+        webSearchResults: this.extractResponsesSources(responseJson.output) },
       'stop'
     );
   }
 
   private buildOpenAIHeaders(): Record<string, string> {
-    return {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${this.apiKey}`
-    };
+    return buildBearerJsonHeaders(this.apiKey);
+  }
+
+  private extractResponsesSources(output: OpenAIResponsesItem[] | undefined): SearchResult[] {
+    const sources: SearchResult[] = [];
+    const seen = new Set<string>();
+    for (const item of output || []) {
+      if (item.type !== 'message') continue;
+      for (const part of item.content || []) {
+        for (const annotation of part.annotations || []) {
+          if (annotation.type !== 'url_citation') continue;
+          const source = WebSearchUtils.validateSearchResult({
+            title: annotation.title || annotation.url,
+            url: annotation.url
+          });
+          if (source && !seen.has(source.url)) {
+            seen.add(source.url);
+            sources.push(source);
+          }
+        }
+      }
+    }
+    return sources;
+  }
+
+  private withSearchUsage(usage: TokenUsage | undefined, output: OpenAIResponsesItem[] | undefined): TokenUsage | undefined {
+    const searches = (output || []).filter(item =>
+      item.type === 'web_search_call' && item.action?.type === 'search').length;
+    return searches > 0 ? { ...usage, promptTokens: usage?.promptTokens || 0,
+      completionTokens: usage?.completionTokens || 0, totalTokens: usage?.totalTokens || 0,
+      webSearchRequests: searches, webSearchCost: searches * 0.01 } : usage;
   }
 
   /**
@@ -798,21 +863,7 @@ export class OpenAIAdapter extends BaseAdapter {
    * Get model pricing
    */
   getModelPricing(modelId: string): Promise<ModelPricing | null> {
-    try {
-      const models = ModelRegistry.getProviderModels('openai');
-      const model = models.find(m => m.apiName === modelId);
-      if (!model) {
-        return Promise.resolve(null);
-      }
-
-      return Promise.resolve({
-        rateInputPerMillion: model.inputCostPerMillion,
-        rateOutputPerMillion: model.outputCostPerMillion,
-        currency: 'USD'
-      });
-    } catch {
-      return Promise.resolve(null);
-    }
+    return Promise.resolve(getRegistryModelPricing('openai', modelId));
   }
 }
 

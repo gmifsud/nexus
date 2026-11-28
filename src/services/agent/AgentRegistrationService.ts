@@ -174,6 +174,9 @@ export class AgentRegistrationService implements AgentRegistrationServiceInterfa
         this.safeInitialize('contentManager', () => this.initializationService.initializeContentManager()),
         this.safeInitialize('storageManager', () => this.initializationService.initializeStorageManager()),
         this.safeInitialize('canvasManager', () => this.initializationService.initializeCanvasManager()),
+        // baseManager registers itself only when Bases is enabled in the vault;
+        // a false return means the agent is absent, not that init failed.
+        this.safeInitialize('baseManager', () => { this.initializationService.initializeBaseManager(); }),
       ]);
 
       // PHASE 2: Initialize dependent agents IN PARALLEL (where possible)
@@ -183,6 +186,7 @@ export class AgentRegistrationService implements AgentRegistrationServiceInterfa
         this.safeInitialize('memoryManager', () => this.initializationService.initializeMemoryManager()),
         this.safeInitialize('taskManager', () => this.initializationService.initializeTaskManager()),
         this.safeInitialize('ingestManager', () => this.initializationService.initializeIngestManager()),
+        this.safeInitialize('skills', () => this.initializationService.initializeSkills()),
       ]);
 
       // Wire cross-agent dependencies (after Phase 2, both agents are available)
@@ -278,7 +282,7 @@ export class AgentRegistrationService implements AgentRegistrationServiceInterfa
    */
   private getMemorySettings(): MemorySettings {
     const pluginWithSettings = this.plugin as Plugin & { settings?: { settings?: { memory?: MemorySettings } } };
-    return (pluginWithSettings?.settings?.settings?.memory ?? {}) as unknown as MemorySettings;
+    return pluginWithSettings?.settings?.settings?.memory ?? {};
   }
 
   /**

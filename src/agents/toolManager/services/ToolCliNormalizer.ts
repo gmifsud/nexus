@@ -26,6 +26,7 @@ const TOP_LEVEL_CONTEXT_KEYS = new Set([
   'memory',
   'goal',
   'constraints',
+  'operationId',
   'imageProvider',
   'imageModel',
   'transcriptionProvider',
@@ -38,6 +39,7 @@ const CONTEXT_FLAG_NAMES = new Set([
   'memory',
   'goal',
   'constraints',
+  'operation-id',
   'image-provider',
   'image-model',
   'transcription-provider',
@@ -252,7 +254,14 @@ export function tokenizeWithMeta(input: string): QuotedToken[] {
   // commands. Throw loud so the caller sees the malformed input.
   if (quote !== null) {
     const quoteName = quote === '"' ? 'double' : 'single';
-    throw new Error(`Unclosed ${quoteName} quote in segment "${input}".`);
+    // The usual cause is an UNESCAPED quote character inside the value (very
+    // common in multiline Markdown), not truly missing closers. Say so, or the
+    // caller concludes multiline itself is unsupported and flattens the content.
+    throw new Error(
+      `Unclosed ${quoteName} quote in segment "${input}". ` +
+      `If the value itself contains ${quoteName} quotes, escape each one (\\${quote}). ` +
+      'Literal newlines inside a quoted value are supported — do not flatten multiline content.'
+    );
   }
 
   if (hasToken || current.length > 0) {
@@ -312,7 +321,7 @@ function coerceValue(raw: string, type: string): unknown {
     if (jsonItems !== null) {
       return jsonItems.map((item: unknown) => coerceArrayItem(item, itemType));
     }
-    return splitCsvRespectingQuotes(stripOuterArrayBrackets(raw)).map(item => coerceValue(item, itemType));
+    return splitArrayInput(raw).map(item => coerceValue(item, itemType));
   }
 
   if (type === 'object') {
@@ -340,7 +349,7 @@ function coerceValue(raw: string, type: string): unknown {
         // Malformed JSON → fall through to CSV split.
       }
     }
-    const items = splitCsvRespectingQuotes(stripOuterArrayBrackets(raw));
+    const items = splitArrayInput(raw);
     if (items.length >= 2) return items;
     if (items.length === 1) return items[0];
     return raw;
@@ -366,8 +375,6 @@ function coerceValue(raw: string, type: string): unknown {
  * Bare CSV like `[[A]],[[B]]` (no outer wrapper) is preserved: depth zeroes
  * out mid-string at the close of the first wikilink, so the function bails
  * and returns `raw` unchanged.
- *
- * Issue: ProfSynapse/nexus#TBD.
  */
 export function stripOuterArrayBrackets(raw: string): string {
   const trimmed = raw.trim();
@@ -462,6 +469,32 @@ export function splitCsvRespectingQuotes(input: string): string[] {
 }
 
 /**
+ * Split a raw CLI value into array items for an `array<...>` / `oneOfArray`
+ * slot. Bracket-unwrapping (`stripOuterArrayBrackets`) is only meaningful for a
+ * MULTI-item array, and a multi-item array always carries a top-level comma.
+ * So if the raw value has no top-level comma it is a single scalar and is
+ * returned verbatim — never unwrapped.
+ *
+ * Bug this guards: a lone Obsidian wikilink `[[Note]]` is structurally
+ * indistinguishable from a one-element array literal `[ ... ]` — both open `[`,
+ * close `]`, and balance. `stripOuterArrayBrackets` would eat the outer pair and
+ * write the corrupted `[Note]` to frontmatter. Gating on comma presence keeps
+ * `[[Note]]` intact (no comma → scalar) while still unwrapping a real wrapped
+ * array like `[[[A]],[[B]],[[C]]]` (has commas → unwrap → 3 items).
+ */
+export function splitArrayInput(raw: string): string[] {
+  const direct = splitCsvRespectingQuotes(raw);
+  // Fewer than 2 top-level items ⇒ not a multi-item array, so the outer-bracket
+  // wrapper semantics don't apply. Return the UN-stripped split: a single
+  // `[[Note]]` stays intact (brackets kept), and a zero-item empty/whitespace
+  // value yields `[]` so callers fall through to their raw-scalar handling.
+  if (direct.length < 2) return direct;
+  // 2+ items ⇒ a real array; unwrap a single outer `[...]` pair (if any) and
+  // re-split so `[[[A]],[[B]],[[C]]]` recovers its three wikilinks.
+  return splitCsvRespectingQuotes(stripOuterArrayBrackets(raw));
+}
+
+/**
  * Descriptor of a single CLI segment parsed for display.
  * Registry-free: agent and tool are the CLI aliases as written by the LLM,
  * not the canonical slugs the executor resolves them to. Use only for
@@ -479,6 +512,10 @@ export interface CliDisplaySegment {
  * entry per comma-separated segment. Tokens inside a segment are: the
  * agent alias, the tool slug, then `--flag value` pairs or positional
  * values. Flags not followed by a value are treated as boolean-true.
+ *
+ * Verbatim `@key` references are NOT resolved here (the `values` map is not
+ * available during streaming preview) — the placeholder is shown as-is and
+ * post-execution events carry the substituted params.
  */
 export function parseCliForDisplay(toolString: string): CliDisplaySegment[] {
   return splitTopLevelSegments(toolString).flatMap(segment => {
@@ -544,8 +581,271 @@ export function parseCliForDisplay(toolString: string): CliDisplaySegment[] {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Context-contract steering
+//
+// The two-tool surface declares memory + goal as required (see UseToolTool's
+// schema), but schema `required` is documentation only — nothing enforces it at
+// runtime. These pure helpers turn a poorly-filled context block into
+// predictable, model-facing steering so a model can self-correct. Shared by
+// production (UseToolTool execution) and the eval harness (recovery grading) so
+// both agree on what "filled correctly" means.
+// ---------------------------------------------------------------------------
+
+export type ContextContractField = 'memory' | 'goal' | 'workspaceId' | 'sessionId';
+
+export interface ContextContractViolation {
+  field: ContextContractField;
+  message: string;
+}
+
+// Placeholder detection. Models don't only send the empty string — they send
+// dismissive fillers ("N/A", "N/A (First turn)", "None yet", "TBD"). We
+// normalize (drop parentheticals + punctuation) then match against compact
+// tokens, known phrases, and a short leading-dismissive heuristic. Real
+// summaries (sentences) pass; one-word/dismissive fillers are caught.
+const COMPACT_PLACEHOLDERS = new Set([
+  'string', 'todo', 'tbd', 'tba', 'na', 'none', 'nil', 'null', 'undefined',
+  'xxx', 'idk', 'placeholder', 'example', 'memory', 'goal', 'empty', 'nothing',
+  'noidea', 'unknown',
+]);
+const PHRASE_PLACEHOLDERS = new Set([
+  'your memory here', 'your goal here', 'no memory', 'no memory yet', 'none yet',
+  'nothing yet', 'not applicable', 'no context', 'no prior context', 'first turn',
+  'no summary', 'to be determined', 'to be added', 'no goal', 'no goal yet',
+]);
+const LEADING_DISMISSIVE = new Set(['na', 'none', 'tbd', 'todo', 'nil', 'nothing', 'empty']);
+
+function normalizeForPlaceholder(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, ' ')   // drop parentheticals, e.g. "(first turn)"
+    .replace(/[^a-z0-9]+/g, ' ')   // punctuation/symbols -> space
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
+function isPlaceholderText(value: string): boolean {
+  const n = normalizeForPlaceholder(value);
+  if (n.length === 0) return true;
+  if (PHRASE_PLACEHOLDERS.has(n)) return true;
+  if (COMPACT_PLACEHOLDERS.has(n.replace(/ /g, ''))) return true;
+  const tokens = n.split(' ');
+  if (tokens.length <= 3 && LEADING_DISMISSIVE.has(tokens[0])) return true;
+  return false;
+}
+
+// memory/goal are required: empty OR placeholder/dismissive is a violation.
+function isMeaningfulContextValue(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  if (value.trim().length === 0) return false;
+  return !isPlaceholderText(value);
+}
+
+// sessionId carries a valid silent default (auto-session), and an absent or
+// empty workspaceId is either inherited from the session's bind upstream or
+// refused by normalizeContext — see WORKSPACE_ID_REQUIRED_MESSAGE. So blank is
+// never this function's business; only a present, non-empty placeholder is junk.
+function isPlaceholderJunk(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  if (value.trim().length === 0) return false;
+  return isPlaceholderText(value);
+}
+
+/**
+ * Collect predictable steering for a useTools context block.
+ * - memory + goal: hard-required (empty or placeholder → steer).
+ * - workspaceId: "bound or explicit" is enforced once, in normalizeContext;
+ *   here we only steer a present-but-junk value.
+ * - sessionId: defaults silently; steer only if present-but-junk.
+ * Pure — no agent registry needed, so the eval harness can call it directly.
+ */
+export function collectContextContractViolations(
+  params: Pick<UseToolParams, 'memory' | 'goal' | 'workspaceId' | 'sessionId'>
+): ContextContractViolation[] {
+  const violations: ContextContractViolation[] = [];
+
+  if (!isMeaningfulContextValue(params.memory)) {
+    violations.push({
+      field: 'memory',
+      message: 'The "memory" field is empty. Fill it with a brief summary of the conversation so far — what you are doing and what you have learned — then re-issue the call.',
+    });
+  }
+  if (!isMeaningfulContextValue(params.goal)) {
+    violations.push({
+      field: 'goal',
+      message: 'The "goal" field is empty. State the current objective in one sentence, then re-issue the call.',
+    });
+  }
+  if (isPlaceholderJunk(params.workspaceId)) {
+    violations.push({
+      field: 'workspaceId',
+      message: 'The "workspaceId" looks like a placeholder. Use "default" for the global workspace, or an exact workspace name or ID from getTools — or omit it to keep the workspace this session already uses.',
+    });
+  }
+  if (isPlaceholderJunk(params.sessionId)) {
+    violations.push({
+      field: 'sessionId',
+      message: 'The "sessionId" looks like a placeholder. Reuse one stable, human-readable session name for the whole conversation.',
+    });
+  }
+
+  return violations;
+}
+
+/** Build one recoverable, model-facing steering message from violations. */
+export function formatContextContractError(violations: ContextContractViolation[]): string {
+  if (violations.length === 0) return '';
+  if (violations.length === 1) {
+    return `Context incomplete — ${violations[0].message}`;
+  }
+  const lines = violations.map((v) => `- ${v.message}`).join('\n');
+  return `Context incomplete. Fix the following, then re-issue the call:\n${lines}`;
+}
+
+// ---------------------------------------------------------------------------
+// Verbatim values side-channel
+//
+// A model composing the `tool` string escapes content TWICE (once for JSON,
+// once for the CLI quoting contract), and the stacked escaping silently
+// corrupts backslash-heavy content: inside quotes `\t`/`\n`/`\r` decode and
+// any other `\X` drops its backslash, so `C:\temp\notes` arrives as
+// `C:<tab>emp<newline>otes`. The `values` map is the lossless channel: content
+// is escaped once at the JSON layer, referenced from the tool string as
+// `@key`, and substituted AFTER tokenization with no escape processing —
+// the MCP/chat counterpart of the terminal CLI's --<flag>-file/-stdin
+// transports.
+// ---------------------------------------------------------------------------
+
+/** A referenceable key: `@` + this, as its own unquoted token. */
+const VERBATIM_KEY_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
+
+/**
+ * Validate the `values` map shape at the service layer (schema `required`/
+ * `type` is documentation only — see the tool-schema validation rule).
+ * Returns undefined for absent/empty maps so the parser takes the untouched
+ * fast path and pre-`values` behavior is bit-identical.
+ */
+function normalizeVerbatimValues(raw: unknown): Record<string, string> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isRecord(raw)) {
+    throw new Error('"values" must be an object mapping names to strings, e.g. {"ctx": "...content..."}, referenced from the tool string as @ctx.');
+  }
+  for (const [key, value] of Object.entries(raw)) {
+    if (!VERBATIM_KEY_RE.test(key)) {
+      throw new Error(`values key "${key}" cannot be referenced from the tool string. Use letters, digits, "_" or "-" (e.g. "ctx"), then reference it as @ctx.`);
+    }
+    if (typeof value !== 'string') {
+      throw new Error(`values.${key} must be a string, got ${Array.isArray(value) ? 'array' : typeof value}. JSON-stringify structured data before passing it.`);
+    }
+  }
+  return Object.keys(raw).length > 0 ? (raw as Record<string, string>) : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// workspaceId: pass it once, it is remembered (#214)
+//
+// A session's workspace is bound by the first useTools call that names one
+// (or by a successful `memory load-workspace`) and inherited by every later
+// call in that session — ToolExecutionStrategy.processSession resolves
+//   explicit on this call → the session's last bind → UNBOUND
+// and writes the winner onto `params.workspaceId` before this normalizer runs.
+// `workspaceId` is therefore no longer in the `required` array of either
+// envelope schema: a call that omits it is the normal case after the first.
+//
+// What reaches this function is the RESOLVED value, so an empty one means the
+// session has never been bound. That still fails, and fails HERE, because the
+// alternative is the bug #214 reports: the old `params.workspaceId || 'default'`
+// quietly filed an unbound call under the global workspace, and a caller whose
+// template rendered `workspaceId: ""` behaved differently from one that omitted
+// the field while its traces, sessions and states landed somewhere it never
+// asked for. Empty, blank and absent all mean UNBOUND; none of them means
+// 'default'. Surrounding whitespace is trimmed rather than refused: ` default `
+// is unambiguous, and trimming keeps it from reaching the repository guard as
+// a distinct path segment.
+// ---------------------------------------------------------------------------
+
+export const WORKSPACE_ID_REQUIRED_MESSAGE =
+  'This session has no workspace yet. Pass "workspaceId" once — "default" for the global workspace, '
+  + 'or an exact name/id from availableWorkspaces — or load one with "memory load-workspace" in its own call '
+  + '(it, "memory list-workspaces" and "memory create-workspace" are the only commands that run before a workspace is chosen); '
+  + 'later calls in this session inherit it.';
+
+/**
+ * The commands an UNBOUND session may run: choosing a workspace needs a way
+ * to see the choices, to make one when none fits, and to pick one — and all
+ * three live behind useTools. `create-workspace` is not scoped to any
+ * workspace (it makes one), and the guidance says "create, then load", so the
+ * load still does the binding. Anything else waits for the choice — see
+ * isWorkspaceSelectionOnlyCommand.
+ */
+const WORKSPACE_SELECTION_COMMANDS = new Set(['loadworkspace', 'listworkspaces', 'createworkspace']);
+
+function normalizeCommandWord(value: string): string {
+  return value.replace(/[-_\s]/g, '').toLowerCase();
+}
+
+/**
+ * True when EVERY command in a useTools `tool` string is a workspace-selection
+ * command (`memory load-workspace`, `memory list-workspaces`,
+ * `memory create-workspace`).
+ *
+ * Why every, not the first: normalizeContext stamps ONE workspaceId onto the
+ * whole batch. If `memory load-workspace X, content read --path a.md` were
+ * allowed through unbound, the read would run under 'default' while the
+ * session was being bound to X — the exact misfiling #214 reports. A mixed
+ * batch on an unbound session gets the steer and does the load in its own
+ * call first. Tokenises with the same splitter the executor uses, so a quoted
+ * comma inside a value cannot fake a second command.
+ */
+export function isWorkspaceSelectionOnlyCommand(toolString: unknown): boolean {
+  if (typeof toolString !== 'string' || toolString.trim().length === 0) {
+    return false;
+  }
+  const segments = splitTopLevelSegments(toolString);
+  if (segments.length === 0) {
+    return false;
+  }
+  return segments.every(segment => {
+    const tokens = tokenizeWithMeta(segment);
+    if (tokens.length < 2) {
+      return false;
+    }
+    const agent = normalizeCommandWord(tokens[0].value);
+    const tool = normalizeCommandWord(tokens[1].value);
+    return (agent === 'memory' || agent === 'memorymanager') && WORKSPACE_SELECTION_COMMANDS.has(tool);
+  });
+}
+
+/**
+ * Accept the session's resolved workspaceId, or throw the recoverable
+ * "pass it once" steer when the session is still unbound.
+ * @param raw - The resolved top-level workspaceId (explicit or inherited)
+ * @returns The trimmed workspace identifier
+ */
+export function normalizeRequiredWorkspaceId(raw: unknown): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (trimmed.length === 0) {
+    throw new Error(WORKSPACE_ID_REQUIRED_MESSAGE);
+  }
+  return trimmed;
+}
+
 export class ToolCliNormalizer {
   constructor(private agentRegistry: Map<string, IAgent>) {}
+
+  /**
+   * Enforce the required context contract for an EXECUTION (useTools) call.
+   * Throws a recoverable steering error if memory/goal are missing or any
+   * provided ID field is an obvious placeholder. Discovery (getTools) is exempt
+   * — it is often the first call, before there is any conversation to summarize.
+   */
+  validateExecutionContext(params: UseToolParams): void {
+    const violations = collectContextContractViolations(params);
+    if (violations.length > 0) {
+      throw new Error(formatContextContractError(violations));
+    }
+  }
 
   normalizeContext(params: GetToolsParams | UseToolParams): ToolContext {
     if (hasOwn(params, 'context')) {
@@ -553,7 +853,7 @@ export class ToolCliNormalizer {
     }
 
     return {
-      workspaceId: params.workspaceId || 'default',
+      workspaceId: normalizeRequiredWorkspaceId(params.workspaceId),
       sessionId: params.sessionId || `session_${Date.now()}`,
       memory: params.memory || '',
       goal: params.goal || '',
@@ -608,11 +908,39 @@ export class ToolCliNormalizer {
       throw new Error('tool is required. Use a top-level CLI command string such as "content read --path notes/today.md".');
     }
 
-    return splitTopLevelSegments(command).map(segment => this.parseCommandSegment(segment));
+    const values = normalizeVerbatimValues(params.values);
+    const usedKeys = new Set<string>();
+    const calls = splitTopLevelSegments(command).map(segment => this.parseCommandSegment(segment, values, usedKeys));
+
+    // A declared-but-unreferenced value means the content the caller prepared
+    // never reached any tool — silent data loss. Fail loud instead.
+    if (values) {
+      const unused = Object.keys(values).filter(key => !usedKeys.has(key));
+      if (unused.length > 0) {
+        throw new Error(
+          `"values" declares ${unused.map(key => `"${key}"`).join(', ')} but the tool string never references ${unused.length > 1 ? 'them' : 'it'}. ` +
+          `Reference each as @${unused[0]} where the content belongs, or remove it — an unreferenced value is never sent to any tool.`
+        );
+      }
+    }
+
+    return calls;
   }
 
-  buildCliSchema(agentName: string, tool: ToolLike): CliToolSchema {
+  buildCliSchema(agentName: string, tool: ToolLike, options?: { compact?: boolean }): CliToolSchema {
     const baseCommand = `${this.getAgentAlias(agentName)} ${toKebabCase(tool.slug)}`;
+
+    // Compact mode (broad/agent-level discovery): just enough to pick a tool and drill in.
+    // Skips the heavy per-argument descriptions + examples that bloat a full `--help` dump.
+    if (options?.compact) {
+      return {
+        agent: agentName,
+        tool: tool.slug,
+        description: tool.description,
+        command: baseCommand
+      };
+    }
+
     const inputSchema = this.stripCommonParams(tool.getParameterSchema() as Record<string, unknown>);
     const properties = isRecord(inputSchema.properties) ? inputSchema.properties : {};
     const required = new Set(Array.isArray(inputSchema.required) ? inputSchema.required.filter((value): value is string => typeof value === 'string') : []);
@@ -701,7 +1029,39 @@ export class ToolCliNormalizer {
     return result;
   }
 
-  private parseCommandSegment(segment: string): ToolCallParams {
+  /**
+   * Resolve a value token against the verbatim `values` map. An UNQUOTED token
+   * that is exactly `@key` substitutes to the declared string with no escape
+   * processing; quoting the token (`"@key"`) is the documented way to pass the
+   * literal text `@key`. With no `values` map the token is returned untouched,
+   * so pre-`values` behavior is unchanged. An `@`-shaped token that misses the
+   * map is far more likely a typo than data (the caller opted in by sending
+   * `values`), so it fails loud with the declared keys.
+   */
+  private resolveVerbatimToken(
+    raw: string,
+    wasQuoted: boolean,
+    values: Record<string, string> | undefined,
+    usedKeys: Set<string>
+  ): string {
+    if (!values || wasQuoted || !raw.startsWith('@')) return raw;
+    const key = raw.slice(1);
+    if (!VERBATIM_KEY_RE.test(key)) return raw;
+    if (Object.prototype.hasOwnProperty.call(values, key)) {
+      usedKeys.add(key);
+      return values[key];
+    }
+    throw new Error(
+      `Unknown verbatim reference "@${key}". "values" declares: ${Object.keys(values).map(k => `@${k}`).join(', ')}. ` +
+      `Declare "${key}" in "values", or quote the token ("@${key}") to pass it as literal text.`
+    );
+  }
+
+  private parseCommandSegment(
+    segment: string,
+    values?: Record<string, string>,
+    usedKeys: Set<string> = new Set()
+  ): ToolCallParams {
     const tokens = tokenizeWithMeta(segment);
     if (tokens.length < 2) {
       throw new Error(`Invalid command "${segment}". Expected "agent tool-name [flags...]"`);
@@ -725,7 +1085,7 @@ export class ToolCliNormalizer {
     });
 
     const params: Record<string, unknown> = {};
-    const positionalArgs = cliSchema.arguments.filter(arg => arg.positional);
+    const positionalArgs = (cliSchema.arguments ?? []).filter(arg => arg.positional);
     let positionalIndex = 0;
 
     for (let index = 2; index < tokens.length; index += 1) {
@@ -752,7 +1112,7 @@ export class ToolCliNormalizer {
           if (inlineValue !== undefined) {
             throw new Error(`Negation flag "--${normalizedFlag}" cannot be combined with =value.`);
           }
-          const boolArg = cliSchema.arguments.find(arg => arg.flag === `--${normalizedFlag.slice(3)}` && arg.type === 'boolean');
+          const boolArg = (cliSchema.arguments ?? []).find(arg => arg.flag === `--${normalizedFlag.slice(3)}` && arg.type === 'boolean');
           if (!boolArg) {
             throw new Error(`Unknown flag "${token.value}" for ${resolved.agentName}.${resolved.toolSlug}. Call getTools first to inspect supported flags.`);
           }
@@ -761,7 +1121,7 @@ export class ToolCliNormalizer {
         }
 
         const flagSpec = `--${normalizedFlag}`;
-        const arg = cliSchema.arguments.find(item => item.flag === flagSpec);
+        const arg = (cliSchema.arguments ?? []).find(item => item.flag === flagSpec);
         if (!arg) {
           throw new Error(`Unknown flag "${token.value}" for ${resolved.agentName}.${resolved.toolSlug}. Call getTools first to inspect supported flags.`);
         }
@@ -802,7 +1162,9 @@ export class ToolCliNormalizer {
           if (inlineValue === '') {
             throw new Error(`Flag "${flagSpec}" requires a non-empty value after "=". Use '${flagSpec} ""' if an empty string is intended.`);
           }
-          value = inlineValue;
+          // A flag token is unquoted by construction (looksLikeFlag), so its
+          // inline value is eligible for verbatim substitution.
+          value = this.resolveVerbatimToken(inlineValue, false, values, usedKeys);
         } else {
           const next = tokens[index + 1];
           if (next === undefined) {
@@ -814,7 +1176,7 @@ export class ToolCliNormalizer {
           if (!next.wasQuoted && next.value.startsWith('--')) {
             throw new Error(`Flag "${flagSpec}" requires a value, got flag "${next.value}".`);
           }
-          value = next.value;
+          value = this.resolveVerbatimToken(next.value, next.wasQuoted, values, usedKeys);
           index += 1;
         }
 
@@ -836,14 +1198,23 @@ export class ToolCliNormalizer {
 
       const positional = positionalArgs[positionalIndex];
       if (!positional) {
-        throw new Error(`Too many positional arguments for ${resolved.agentName}.${resolved.toolSlug}. Call getTools first to inspect supported flags.`);
+        // A multiline value that lost its quoting (or had an unescaped quote
+        // inside) explodes into many bogus positional tokens. Name that cause,
+        // or the caller concludes multiline is unsupported and flattens it.
+        const multilineHint = segment.includes('\n')
+          ? ' This command contains multiline text: wrap each multiline value in double quotes and escape any embedded double quotes as \\". Multiline values are supported — do not flatten them.'
+          : '';
+        throw new Error(`Too many positional arguments for ${resolved.agentName}.${resolved.toolSlug}.${multilineHint} Call getTools first to inspect supported flags.`);
       }
 
-      params[positional.name] = coerceValue(token.value, positional.type);
+      params[positional.name] = coerceValue(
+        this.resolveVerbatimToken(token.value, token.wasQuoted, values, usedKeys),
+        positional.type
+      );
       positionalIndex += 1;
     }
 
-    for (const arg of cliSchema.arguments) {
+    for (const arg of (cliSchema.arguments ?? [])) {
       if (arg.required && params[arg.name] === undefined) {
         throw new Error(`Missing required argument "${arg.name}" for ${resolved.agentName}.${resolved.toolSlug}.`);
       }

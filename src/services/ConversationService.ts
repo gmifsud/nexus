@@ -9,6 +9,7 @@
 // The adapter is prioritized if available, otherwise falls back to legacy.
 
 import { Plugin } from 'obsidian';
+import { isRemoteAgentReply } from '../utils/remoteAgentMessages';
 import { FileSystemService } from './storage/FileSystemService';
 import { IndexManager } from './storage/IndexManager';
 import { IndividualConversation, ConversationMetadata as LegacyConversationMetadata } from '../types/storage/StorageTypes';
@@ -20,8 +21,23 @@ export type { IndividualConversation, ConversationMessage } from '../types/stora
 import { IStorageAdapter } from '../database/interfaces/IStorageAdapter';
 import { PaginationParams, PaginatedResult, calculatePaginationMetadata } from '../types/pagination/PaginationTypes';
 import type { ToolCallMessageHistoryOptions } from '../database/repositories/interfaces/IMessageRepository';
-import { StorageAdapterOrGetter, resolveAdapter, withDualBackend, withReadableBackend } from './helpers/DualBackendExecutor';
-import { convertToLegacyMetadata, convertToLegacyConversation, populateMessageBranches } from './helpers/ConversationTypeConverters';
+import { StorageAdapterOrGetter, resolveAdapter, withDualBackend, withReadableBackend, withWritableBackend } from './helpers/DualBackendExecutor';
+import { convertToLegacyMetadata, convertToLegacyConversation, populateMessageBranches, readPersistedMessageAccounting, withPersistedMessageAccounting } from './helpers/ConversationTypeConverters';
+import { toEventToolCalls } from '../database/utils/toolCallEvents';
+
+/** What `updateConversation` compares a message against before writing it. */
+interface StoredMessageSnapshot {
+  id: string;
+  content: string | null;
+  state: string;
+  reasoning?: string;
+  reasoningSegments?: string;
+  toolCallId?: string;
+  activeAlternativeIndex?: number;
+  metadata?: MessageData['metadata'];
+  toolCalls?: MessageData['toolCalls'];
+  alternatives?: MessageData['alternatives'];
+}
 
 type ConversationMessageResult = MessageData;
 
@@ -30,6 +46,7 @@ interface ConversationMessageUpdate {
   state?: 'draft' | 'streaming' | 'complete' | 'aborted' | 'invalid';
   toolCalls?: ToolCall[];
   reasoning?: string;
+  reasoningSegments?: MessageData['reasoningSegments'];
   metadata?: Record<string, unknown>;
 }
 
@@ -69,14 +86,25 @@ function toHybridToolCall(toolCall: LegacyToolCall): ToolCall {
   };
 }
 
+/**
+ * Stable string form of a message's reasoning segments, for the fast-path
+ * change comparison. Undefined and an empty array are the same "no segments".
+ */
+function serializeReasoningSegments(
+  segments: MessageData['reasoningSegments'] | undefined
+): string | undefined {
+  return segments && segments.length > 0 ? JSON.stringify(segments) : undefined;
+}
+
 function toAlternativeMessage(message: LegacyConversationMessage): AlternativeMessage {
   return {
     id: message.id,
     content: message.content ?? null,
     timestamp: message.timestamp,
     toolCalls: message.toolCalls?.map(toHybridToolCall),
-    metadata: message.metadata,
+    metadata: withPersistedMessageAccounting(message),
     reasoning: message.reasoning,
+    reasoningSegments: message.reasoningSegments,
     state: message.state ?? 'complete'
   };
 }
@@ -93,7 +121,8 @@ function toMessageData(message: LegacyConversationMessage, conversationId: strin
     toolCalls: message.toolCalls?.map(toHybridToolCall),
     toolCallId: message.toolCallId,
     reasoning: message.reasoning,
-    metadata: message.metadata,
+    reasoningSegments: message.reasoningSegments,
+    metadata: withPersistedMessageAccounting(message),
     alternatives: message.alternatives?.map(toAlternativeMessage),
     activeAlternativeIndex: message.activeAlternativeIndex
   };
@@ -117,6 +146,11 @@ export class ConversationService {
    */
   private getReadyAdapter(): IStorageAdapter | undefined {
     return resolveAdapter(this.storageAdapterOrGetter);
+  }
+
+  /** This installation's device id, when the storage adapter has one. */
+  getDeviceId(): string | undefined {
+    return this.getReadyAdapter()?.getDeviceId?.();
   }
 
   /**
@@ -154,7 +188,8 @@ export class ConversationService {
   /**
    * Get full conversation with messages (loads individual file or queries from adapter)
    *
-   * KEY IMPROVEMENT: With adapter, messages are paginated from SQLite instead of loading all
+   * Explicit pagination loads one SQLite page; callers without pagination receive
+   * the complete transcript, including messages beyond the first 1000.
    *
    * @param id - Conversation ID
    * @param paginationOptions - Optional pagination parameters for message loading
@@ -176,8 +211,27 @@ export class ConversationService {
           page: paginationOptions?.page ?? 0,
           pageSize: paginationOptions?.pageSize ?? 1000
         });
+        const messages = [...messagesResult.items];
+        if (!paginationOptions) {
+          if (messagesResult.hasNextPage && messages.length === 0) {
+            throw new Error(`[ConversationService] Message pagination made no progress for ${id} at page 0`);
+          }
+          const seenIds = new Set(messages.map(message => message.id));
+          let page = 1;
+          let hasNextPage = messagesResult.hasNextPage;
+          while (hasNextPage) {
+            const next = await adapter.getMessages(id, { page, pageSize: 1000 });
+            if (next.items.length === 0 || next.items.every(message => seenIds.has(message.id))) {
+              throw new Error(`[ConversationService] Message pagination made no progress for ${id} at page ${page}`);
+            }
+            for (const message of next.items) seenIds.add(message.id);
+            messages.push(...next.items);
+            hasNextPage = next.hasNextPage;
+            page += 1;
+          }
+        }
 
-        const conversation = convertToLegacyConversation(metadata, messagesResult.items);
+        const conversation = convertToLegacyConversation(metadata, messages);
         const allBranches = await this.getBranchConversations(id);
         populateMessageBranches(allBranches, conversation.messages);
 
@@ -261,6 +315,7 @@ export class ConversationService {
             sequenceNumber: msg.sequenceNumber,
             toolCalls: msg.toolCalls,
             reasoning: msg.reasoning,
+            reasoningSegments: msg.reasoningSegments,
             metadata: msg.metadata,
             alternatives: msg.alternatives,
             activeAlternativeIndex: msg.activeAlternativeIndex
@@ -494,26 +549,15 @@ export class ConversationService {
           const existingById = new Map(existingMessages.map(m => [m.id, m]));
 
           for (const existingMessage of existingMessages) {
-            if (!nextMessageIds.has(existingMessage.id)) {
+            // Remote jobs append replies independently of foreground chat snapshots.
+            // An absent reply may have arrived after that snapshot was read; only an
+            // explicit message/conversation deletion is allowed to remove it.
+            if (!nextMessageIds.has(existingMessage.id) && !isRemoteAgentReply(existingMessage)) {
               await adapter.deleteMessage(id, existingMessage.id);
             }
           }
 
           for (const msg of nextMessages) {
-            // Fast-path: skip messages that haven't changed.
-            // Compares the scalar fields that cover 95%+ of real updates.
-            // Complex fields (toolCalls, alternatives) are caught by the
-            // safety-net dirty-check in MessageRepository.update().
-            const prev = existingById.get(msg.id);
-            if (prev
-                && (msg.content ?? null) === prev.content
-                && (msg.state ?? 'complete') === prev.state
-                && (msg.reasoning ?? undefined) === (prev.reasoning ?? undefined)
-                && (msg.toolCallId ?? undefined) === (prev.toolCallId ?? undefined)
-                && (msg.activeAlternativeIndex ?? 0) === (prev.activeAlternativeIndex ?? 0)) {
-              continue;
-            }
-
             const convertedToolCalls = msg.toolCalls?.map(tc => ({
               id: tc.id,
               type: 'function' as const,
@@ -521,22 +565,57 @@ export class ConversationService {
                 name: tc.name || 'unknown_tool',
                 arguments: JSON.stringify(tc.parameters || {})
               },
+              // Kept so tool bubbles can be rebuilt; dropping them here used
+              // to erase them from every message saved through this path.
+              name: tc.name,
+              parameters: tc.parameters,
               result: tc.result,
               success: tc.success,
               error: tc.error,
               executionTime: tc.executionTime
             }));
+            const convertedAlternatives = msg.alternatives?.map(toAlternativeMessage);
+
+            // Fast-path: skip messages that haven't changed. Every field the
+            // update below writes has to be compared, or a change to only that
+            // field is silently never saved (stripping an incomplete tool call
+            // on abort used to be lost this way). Tool calls are compared in
+            // the shape the event persists, since the cache holds a different
+            // shape after a replay. A false "changed" only costs the
+            // repository's own dirty check; a false "unchanged" loses data.
+            const prev = existingById.get(msg.id);
+            const persistedMetadata = withPersistedMessageAccounting({
+              ...msg,
+              metadata: msg.replaceMetadata ? msg.metadata : { ...prev?.metadata, ...msg.metadata },
+            });
+            if (prev
+                && (msg.content ?? null) === prev.content
+                && (msg.state ?? 'complete') === prev.state
+                && (msg.reasoning ?? undefined) === (prev.reasoning ?? undefined)
+                && serializeReasoningSegments(msg.reasoningSegments) === prev.reasoningSegments
+                && (msg.toolCallId ?? undefined) === (prev.toolCallId ?? undefined)
+                && (msg.activeAlternativeIndex ?? 0) === (prev.activeAlternativeIndex ?? 0)
+                && JSON.stringify(persistedMetadata ?? null) === JSON.stringify(prev.metadata ?? null)
+                && (convertedToolCalls === undefined
+                  || JSON.stringify(toEventToolCalls(convertedToolCalls) ?? null) === JSON.stringify(toEventToolCalls(prev.toolCalls) ?? null))
+                && (convertedAlternatives === undefined
+                  || JSON.stringify(convertedAlternatives) === JSON.stringify(prev.alternatives ?? null))) {
+              delete msg.replaceMetadata;
+              continue;
+            }
 
             await adapter.updateMessage(id, msg.id, {
               content: msg.content ?? null,
               state: msg.state,
               reasoning: msg.reasoning,
+              reasoningSegments: msg.reasoningSegments,
               toolCalls: convertedToolCalls,
               toolCallId: msg.toolCallId,
-              metadata: msg.metadata,
-              alternatives: msg.alternatives?.map(toAlternativeMessage),
+              metadata: persistedMetadata ?? null,
+              alternatives: convertedAlternatives,
               activeAlternativeIndex: msg.activeAlternativeIndex
             });
+            delete msg.replaceMetadata;
           }
         }
 
@@ -566,8 +645,17 @@ export class ConversationService {
           message_count: updates.messages?.length ?? conversation.message_count
         };
 
+        // The replacement flag only controls this save. Legacy JSON stores
+        // messages directly, so remove it from the serialized snapshot.
+        updatedConversation.messages = updatedConversation.messages.map(message => {
+          const persistedMessage = { ...message };
+          delete persistedMessage.replaceMetadata;
+          return persistedMessage;
+        });
+
         await this.fileSystem.writeConversation(id, updatedConversation);
         await this.indexManager.updateConversationInIndex(updatedConversation);
+        updates.messages?.forEach(message => { delete message.replaceMetadata; });
       }
     );
   }
@@ -580,8 +668,8 @@ export class ConversationService {
    * full objects enable content/state comparison that avoids redundant writes
    * (the data is already fetched by adapter.getMessages, so this is free).
    */
-  private async getAllAdapterMessages(adapter: IStorageAdapter, conversationId: string): Promise<Array<{ id: string; content: string | null; state: string; reasoning?: string; toolCallId?: string; activeAlternativeIndex?: number }>> {
-    const messages: Array<{ id: string; content: string | null; state: string; reasoning?: string; toolCallId?: string; activeAlternativeIndex?: number }> = [];
+  private async getAllAdapterMessages(adapter: IStorageAdapter, conversationId: string): Promise<StoredMessageSnapshot[]> {
+    const messages: StoredMessageSnapshot[] = [];
     let page = 0;
     let hasNextPage = true;
 
@@ -596,8 +684,12 @@ export class ConversationService {
         content: message.content,
         state: message.state,
         reasoning: message.reasoning,
+        reasoningSegments: serializeReasoningSegments(message.reasoningSegments),
         toolCallId: message.toolCallId,
         activeAlternativeIndex: message.activeAlternativeIndex,
+        metadata: message.metadata,
+        toolCalls: message.toolCalls,
+        alternatives: message.alternatives,
       })));
       hasNextPage = !!result.hasNextPage;
       page += 1;
@@ -623,7 +715,9 @@ export class ConversationService {
    * Delete conversation (deletes from adapter or legacy storage)
    */
   async deleteConversation(id: string): Promise<void> {
-    return withDualBackend(
+    // Destructive: must not silently route to the legacy store while the
+    // adapter is still hydrating. See #333 and withWritableBackend.
+    return withWritableBackend(
       this.storageAdapterOrGetter,
       async (adapter) => {
         await adapter.deleteConversation(id);
@@ -675,10 +769,10 @@ export class ConversationService {
             timestamp: Date.now(),
             state: initialState,
             toolCalls: params.toolCalls,
-            metadata: params.metadata
+            metadata: withPersistedMessageAccounting(params)
           });
 
-          return { success: true, messageId } as { success: boolean; messageId?: string; error?: string };
+          return { success: true, messageId };
         },
         async () => {
           const conversation = await this.fileSystem.readConversation(params.conversationId);
@@ -739,6 +833,46 @@ export class ConversationService {
    * Update an existing message in a conversation
    * Used for streaming updates, state changes, and adding tool results
    */
+  private chatWrites = new Map<string, Promise<void>>();
+
+  /** Serialize targeted chat writes; never infer deletions from a caller's snapshot. */
+  async updateChatMessage(conversationId: string, messageId: string, updates: Partial<import('../types/chat/ChatTypes').ConversationMessage>): Promise<void> {
+    const previous = this.chatWrites.get(conversationId) ?? Promise.resolve();
+    const write = previous.catch(() => undefined).then(() => withDualBackend(
+      this.storageAdapterOrGetter,
+      async adapter => {
+        const existing = adapter.getMessage ? await adapter.getMessage(messageId)
+          : (await this.getAllAdapterMessages(adapter, conversationId)).find(message => message.id === messageId);
+        if (!existing || ('conversationId' in existing && existing.conversationId !== conversationId)) throw new Error('Message no longer exists');
+        const accounting = readPersistedMessageAccounting(existing.metadata);
+        const metadata = withPersistedMessageAccounting({
+          ...accounting, ...updates,
+          metadata: updates.replaceMetadata ? updates.metadata : { ...existing.metadata, ...updates.metadata },
+        });
+        await adapter.updateMessage(conversationId, messageId, {
+          content: updates.content, state: updates.state, toolCalls: updates.toolCalls,
+          reasoning: updates.reasoning, reasoningSegments: updates.reasoningSegments,
+          activeAlternativeIndex: updates.activeAlternativeIndex,
+          metadata: metadata ?? null,
+          alternatives: updates.alternatives?.map(message => ({ id: message.id, content: message.content, timestamp: message.timestamp, state: message.state ?? 'complete', toolCalls: message.toolCalls, reasoning: message.reasoning, reasoningSegments: message.reasoningSegments, metadata: withPersistedMessageAccounting(message) })),
+        });
+      },
+      async () => {
+        const conversation = await this.fileSystem.readConversation(conversationId);
+        const message = conversation?.messages.find(candidate => candidate.id === messageId);
+        if (!conversation || !message) throw new Error('Message no longer exists');
+        const metadata = updates.replaceMetadata ? updates.metadata : { ...message.metadata, ...updates.metadata };
+        Object.assign(message, updates, { metadata });
+        delete message.replaceMetadata;
+        conversation.updated = Date.now();
+        await this.fileSystem.writeConversation(conversationId, conversation);
+        await this.indexManager.updateConversationInIndex(conversation);
+      }
+    ));
+    this.chatWrites.set(conversationId, write);
+    try { await write; } finally { if (this.chatWrites.get(conversationId) === write) this.chatWrites.delete(conversationId); }
+  }
+
   async updateMessage(
     conversationId: string,
     messageId: string,
@@ -749,7 +883,7 @@ export class ConversationService {
         this.storageAdapterOrGetter,
         async (adapter) => {
           await adapter.updateMessage(conversationId, messageId, updates);
-          return { success: true } as { success: boolean; error?: string };
+          return { success: true };
         },
         async () => {
           const conversation = await this.fileSystem.readConversation(conversationId);
@@ -767,6 +901,7 @@ export class ConversationService {
           if (updates.state !== undefined) message.state = updates.state;
           if (updates.toolCalls !== undefined) message.toolCalls = updates.toolCalls.map(toLegacyToolCall);
           if (updates.reasoning !== undefined) message.reasoning = updates.reasoning;
+          if (updates.reasoningSegments !== undefined) message.reasoningSegments = updates.reasoningSegments;
           if (updates.metadata !== undefined) message.metadata = updates.metadata;
 
           conversation.updated = Date.now();

@@ -88,7 +88,12 @@ describe('startup rebuild large trace-store harness', () => {
 
       expect(adapter.syncCoordinator.fullRebuild).toHaveBeenCalledTimes(1);
       const state = adapter.hydration.getState();
-      expect(state.phase).toBe('running');
+      // `complete`, not `running`. This asserted `running` until the gate fix,
+      // which is the whole of #209: onProgress moves the phase to `running`,
+      // `running` is not query-ready, and nothing used to move it on. A
+      // rebuild that finishes must leave the gate open, or every
+      // waitForQueryReady() caller burns its full idle timeout.
+      expect(state.phase).toBe('complete');
       expect(state.error).toBeUndefined();
     } finally {
       await removeFixture(fixture);
@@ -121,7 +126,7 @@ describe('startup rebuild large trace-store harness', () => {
       expect(cache.markedEventIds.size).toBe(fixture.eventCount);
       expect(cache.rebuiltFts).toBe(true);
       expect(cache.syncState).not.toBeNull();
-      expect(cache.saveCalls).toBeGreaterThanOrEqual(2);
+      expect(cache.saveCalls).toBe(1);
       expect(progress.some(item => item.stage === 'Processing workspace events')).toBe(true);
       expect(progress).toContainEqual({
         stage: 'Processing workspace events',

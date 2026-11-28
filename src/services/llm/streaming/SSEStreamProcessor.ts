@@ -49,11 +49,34 @@
 
 import { createParser, type ParseEvent } from 'eventsource-parser';
 import { StreamChunk, ToolCall } from '../adapters/types';
+import type { AnthropicThinkingBlock } from '../../../types/llm/ProviderTypes';
+import { createProviderStreamError } from './streamErrorFrames';
+import { TokenUsageExtractor } from '../utils/TokenUsageExtractor';
 
+/**
+ * Raw usage as it arrives in a stream event. Provider field names vary
+ * (OpenAI, Anthropic, Google, OpenRouter cost); TokenUsageExtractor.normalize
+ * is the only reader, so keep this loose.
+ */
 export interface SSEParsedUsage {
   prompt_tokens?: number;
   completion_tokens?: number;
   total_tokens?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  server_tool_use?: { web_search_requests?: number };
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  totalTokenCount?: number;
+  cachedContentTokenCount?: number;
+  thoughtsTokenCount?: number;
+  prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number; audio_tokens?: number };
+  completion_tokens_details?: { reasoning_tokens?: number; audio_tokens?: number };
+  cost?: number;
+  is_byok?: boolean;
+  cost_details?: { upstream_inference_cost?: number };
 }
 
 interface SSEToolCallFunction {
@@ -68,6 +91,7 @@ export interface SSEToolCall {
   function?: SSEToolCallFunction;
   reasoning_details?: unknown;
   thought_signature?: unknown;
+  anthropic_thinking_blocks?: AnthropicThinkingBlock[];
 }
 
 export interface SSEParsedEvent extends Record<string, unknown> {
@@ -80,10 +104,34 @@ export interface SSEStreamOptions {
   extractFinishReason: (parsed: SSEParsedEvent) => string | null;
   extractUsage?: (parsed: SSEParsedEvent) => SSEParsedUsage | undefined;
   extractMetadata?: (parsed: SSEParsedEvent) => Record<string, unknown> | null;
+  /** Emit nonterminal metadata chunks as updates arrive (Node SSE path only). */
+  yieldMetadataUpdates?: boolean;
+  /** Emit cumulative per-response usage snapshots before completion. */
+  yieldUsageUpdates?: boolean;
   // Reasoning/thinking extraction for models that support it
   extractReasoning?: (parsed: SSEParsedEvent) => { text: string; complete: boolean } | null;
+  // Some providers deliver a fatal error as an in-stream event (HTTP 200, then an
+  // {"error": {...}} data frame) rather than an HTTP error. Return the message and the
+  // processor throws an LLMProviderError carrying PROVIDER_STREAM_ERROR instead of
+  // silently ending the stream with no output. Honoured identically by every processor
+  // that parses provider frames (processNodeStream, processSSEStream,
+  // processBufferedSSEText, processStream) -- see streamErrorFrames.ts.
+  extractError?: (parsed: SSEParsedEvent) => string | null;
   onParseError?: (error: Error, rawData: string) => void;
   debugLabel?: string;
+  /**
+   * Provider name stamped onto a thrown stream error. BaseAdapter fills this in from
+   * `this.name`; falls back to `debugLabel` for direct callers of the processors.
+   */
+  providerName?: string;
+  /**
+   * The provider sends its usage frame AFTER the finish_reason frame (OpenRouter
+   * with `usage: { include: true }`). When set, a finish_reason does not
+   * complete the stream; `[DONE]` or end-of-stream does, so the completion
+   * chunk carries the usage (tokens, cache reads, provider cost) instead of
+   * leaving it to an out-of-band fetch.
+   */
+  usageArrivesAfterFinish?: boolean;
   // Tool call accumulation settings
   accumulateToolCalls?: boolean;
   toolCallThrottling?: {
@@ -107,6 +155,10 @@ export class SSEStreamProcessor {
 
     let usage: SSEParsedUsage | undefined;
     let metadata: Record<string, unknown> | undefined = undefined;
+    // A fatal error frame delivered over HTTP 200. Recorded here, thrown once the
+    // already-queued events have drained, so partial output is not lost.
+    let streamError: string | undefined = undefined;
+    let streamErrorFrame: unknown;
 
     // Tool call accumulation system
     const toolCallsAccumulator: Map<number, ToolCall> = new Map();
@@ -129,11 +181,7 @@ export class SSEStreamProcessor {
 
       // Handle [DONE] event
       if (event.data === '[DONE]') {
-        const finalUsage = usage ? {
-          promptTokens: usage.prompt_tokens || 0,
-          completionTokens: usage.completion_tokens || 0,
-          totalTokens: usage.total_tokens || 0
-        } : undefined;
+        const finalUsage = usage ? TokenUsageExtractor.normalize(usage) : undefined;
 
         const finalToolCalls = options.accumulateToolCalls && toolCallsAccumulator.size > 0
           ? Array.from(toolCallsAccumulator.values())
@@ -154,6 +202,18 @@ export class SSEStreamProcessor {
 
       try {
         const parsed = JSON.parse(event.data) as SSEParsedEvent;
+
+        // Fatal in-stream error (HTTP 200, then an {"error": {...}} frame). Stop
+        // consuming; the throw after the drain is the real outcome.
+        if (options.extractError) {
+          const errorMessage = options.extractError(parsed);
+          if (errorMessage) {
+            streamError = errorMessage;
+            streamErrorFrame = parsed;
+            isCompleted = true;
+            return;
+          }
+        }
 
         if (options.extractMetadata) {
           metadata = {
@@ -210,6 +270,9 @@ export class SSEStreamProcessor {
               if (typeof toolCall.thought_signature === 'string') {
                 accumulated.thought_signature = toolCall.thought_signature;
               }
+              if (Array.isArray(toolCall.anthropic_thinking_blocks)) {
+                accumulated.anthropic_thinking_blocks = toolCall.anthropic_thinking_blocks;
+              }
 
               toolCallsAccumulator.set(index, accumulated);
               shouldYieldToolCalls = options.toolCallThrottling?.initialYield !== false;
@@ -238,6 +301,9 @@ export class SSEStreamProcessor {
               if (typeof toolCall.thought_signature === 'string' && !existing.thought_signature) {
                 existing.thought_signature = toolCall.thought_signature;
               }
+              if (Array.isArray(toolCall.anthropic_thinking_blocks) && !existing.anthropic_thinking_blocks) {
+                existing.anthropic_thinking_blocks = toolCall.anthropic_thinking_blocks;
+              }
             }
           }
 
@@ -257,22 +323,23 @@ export class SSEStreamProcessor {
           const extractedUsage = options.extractUsage(parsed);
           if (extractedUsage) {
             usage = extractedUsage;
+            if (options.yieldUsageUpdates) {
+              const snapshot = TokenUsageExtractor.normalize(usage);
+              if (snapshot) eventQueue.push({ content: '', complete: false, usage: snapshot });
+            }
           }
         }
 
         // Handle completion
         const finishReason = options.extractFinishReason(parsed);
-        if (finishReason === 'stop' || finishReason === 'length' || finishReason === 'tool_calls') {
+        if (!options.usageArrivesAfterFinish
+          && (finishReason === 'stop' || finishReason === 'length' || finishReason === 'tool_calls')) {
           // Include accumulated tool calls in completion event (same pattern as [DONE])
           const finalToolCalls = options.accumulateToolCalls && toolCallsAccumulator.size > 0
             ? Array.from(toolCallsAccumulator.values())
             : undefined;
 
-          const finalUsageFormatted = usage ? {
-            promptTokens: usage.prompt_tokens || 0,
-            completionTokens: usage.completion_tokens || 0,
-            totalTokens: usage.total_tokens || 0
-          } : undefined;
+          const finalUsageFormatted = usage ? TokenUsageExtractor.normalize(usage) : undefined;
 
           eventQueue.push({
             content: '',
@@ -333,17 +400,28 @@ export class SSEStreamProcessor {
         yield event;
       }
 
-      // If we completed without a completion event, yield one
-      if (!isCompleted || (!eventQueue.length && !completionError)) {
+      // If we completed without a completion event, yield one -- but never claim
+      // success when the stream carried a fatal error frame.
+      if (!streamError && (!isCompleted || (!eventQueue.length && !completionError))) {
+        const finalToolCalls = options.accumulateToolCalls && toolCallsAccumulator.size > 0
+          ? Array.from(toolCallsAccumulator.values())
+          : undefined;
         yield {
           content: '',
           complete: true,
-          usage: usage ? {
-            promptTokens: usage.prompt_tokens || 0,
-            completionTokens: usage.completion_tokens || 0,
-            totalTokens: usage.total_tokens || 0
-          } : undefined
+          usage: usage ? TokenUsageExtractor.normalize(usage) : undefined,
+          toolCalls: finalToolCalls,
+          toolCallsReady: finalToolCalls && finalToolCalls.length > 0 ? true : undefined,
+          metadata
         };
+      }
+
+      if (streamError) {
+        throw createProviderStreamError(
+          streamError,
+          options.providerName || options.debugLabel || 'llm',
+        streamErrorFrame
+        );
       }
 
     } finally {

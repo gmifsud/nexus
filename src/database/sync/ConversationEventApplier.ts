@@ -12,9 +12,12 @@ import {
   ConversationDeletedEvent,
   MessageEvent,
   MessageUpdatedEvent,
+  MessageToolCallUpsertedEvent,
   MessageDeletedEvent,
 } from '../interfaces/StorageEvents';
 import { ISQLiteCacheManager } from './SyncCoordinator';
+import { parseJsonColumn } from '../utils/jsonColumn';
+import { mergeToolCall, type EventToolCall } from '../utils/toolCallEvents';
 
 export class ConversationEventApplier {
   private sqliteCache: ISQLiteCacheManager;
@@ -42,6 +45,9 @@ export class ConversationEventApplier {
         break;
       case 'message_updated':
         await this.applyMessageUpdated(event);
+        break;
+      case 'message_tool_call_upserted':
+        await this.applyMessageToolCallUpserted(event);
         break;
       case 'message_deleted':
         await this.applyMessageDeleted(event);
@@ -147,8 +153,8 @@ export class ConversationEventApplier {
 
     await this.sqliteCache.run(
       `INSERT OR REPLACE INTO messages
-       (id, conversationId, role, content, timestamp, state, toolCallsJson, toolCallId, reasoningContent, sequenceNumber, alternativesJson, activeAlternativeIndex)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, conversationId, role, content, timestamp, state, toolCallsJson, toolCallId, reasoningContent, reasoningSegmentsJson, sequenceNumber, alternativesJson, activeAlternativeIndex, metadataJson)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         event.data.id,
         event.conversationId,
@@ -159,9 +165,11 @@ export class ConversationEventApplier {
         event.data.tool_calls ? JSON.stringify(event.data.tool_calls) : null,
         event.data.tool_call_id ?? null,
         event.data.reasoning ?? null,
+        event.data.reasoning_segments ? JSON.stringify(event.data.reasoning_segments) : null,
         event.data.sequenceNumber ?? 0,
         event.data.alternatives ? JSON.stringify(event.data.alternatives) : null,
-        event.data.activeAlternativeIndex ?? 0
+        event.data.activeAlternativeIndex ?? 0,
+        event.data.metadata ? JSON.stringify(event.data.metadata) : null
       ]
     );
 
@@ -179,6 +187,14 @@ export class ConversationEventApplier {
     if (event.data.content !== undefined) { updates.push('content = ?'); values.push(event.data.content); }
     if (event.data.state !== undefined) { updates.push('state = ?'); values.push(event.data.state); }
     if (event.data.reasoning !== undefined) { updates.push('reasoningContent = ?'); values.push(event.data.reasoning); }
+    if (event.data.reasoning_segments !== undefined) {
+      updates.push('reasoningSegmentsJson = ?');
+      values.push(event.data.reasoning_segments ? JSON.stringify(event.data.reasoning_segments) : null);
+    }
+    if (event.data.metadata !== undefined) {
+      updates.push('metadataJson = ?');
+      values.push(event.data.metadata === null ? null : JSON.stringify(event.data.metadata));
+    }
     if (event.data.tool_calls !== undefined) {
       updates.push('toolCallsJson = ?');
       values.push(event.data.tool_calls ? JSON.stringify(event.data.tool_calls) : null);
@@ -203,6 +219,25 @@ export class ConversationEventApplier {
         values
       );
     }
+  }
+
+  private async applyMessageToolCallUpserted(event: MessageToolCallUpsertedEvent): Promise<void> {
+    const call = event.data?.tool_call;
+    if (!call?.id) {
+      return;
+    }
+    const row = await this.sqliteCache.queryOne<{ toolCallsJson: string | null }>(
+      'SELECT toolCallsJson FROM messages WHERE id = ?',
+      [event.messageId]
+    );
+    if (!row) {
+      return;
+    }
+    const existing = parseJsonColumn<EventToolCall[]>(row.toolCallsJson, 'messages.toolCallsJson') ?? [];
+    await this.sqliteCache.run(
+      'UPDATE messages SET toolCallsJson = ? WHERE id = ?',
+      [JSON.stringify(mergeToolCall(existing, call)), event.messageId]
+    );
   }
 
   private async applyMessageDeleted(event: MessageDeletedEvent): Promise<void> {

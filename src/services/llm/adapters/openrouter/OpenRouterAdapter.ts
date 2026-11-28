@@ -24,6 +24,8 @@ import { WebSearchUtils } from '../../utils/WebSearchUtils';
 import { BRAND_NAME } from '../../../../constants/branding';
 import { MCPToolExecution } from '../shared/ToolExecutionUtils';
 import { SSEToolCall } from '../../streaming/SSEStreamProcessor';
+import { extractStreamErrorMessage } from '../../streaming/streamErrorFrames';
+import { getRegistryModelPricing } from '../shared/StaticModelHelpers';
 
 type JsonObject = Record<string, unknown>;
 
@@ -83,7 +85,10 @@ interface OpenRouterChoice extends JsonObject {
   text?: string;
   delta?: {
     content?: string;
+    annotations?: OpenRouterAnnotation[];
     text?: string;
+    reasoning?: string;
+    reasoning_content?: string;
     tool_calls?: OpenRouterToolCall[];
     toolCalls?: OpenRouterToolCall[];
     reasoning_details?: OpenRouterReasoningEntry[];
@@ -97,6 +102,8 @@ interface OpenRouterChoice extends JsonObject {
   };
   message?: {
     content?: string;
+    reasoning?: string;
+    reasoning_content?: string;
     reasoning_details?: OpenRouterReasoningEntry[];
     annotations?: OpenRouterAnnotation[];
     extra_content?: {
@@ -108,6 +115,8 @@ interface OpenRouterChoice extends JsonObject {
     thoughtSignature?: string;
   };
   reasoning_details?: OpenRouterReasoningEntry[];
+  reasoning?: string;
+  reasoning_content?: string;
   thought_signature?: string;
   thoughtSignature?: string;
   extra_content?: {
@@ -130,12 +139,21 @@ interface OpenRouterResponse extends JsonObject {
     prompt_tokens?: number;
     completion_tokens?: number;
     total_tokens?: number;
+    /** USD, present on the final stream chunk when `usage: { include: true }` was requested. 0 on BYOK. */
+    cost?: number;
+    /** True when billed to the user's own upstream key; the real price is then in cost_details. */
+    is_byok?: boolean;
+    cost_details?: { upstream_inference_cost?: number };
+    prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
+    completion_tokens_details?: { reasoning_tokens?: number };
   };
   data?: {
     native_tokens_prompt?: number;
     tokens_prompt?: number;
     native_tokens_completion?: number;
     tokens_completion?: number;
+    native_tokens_cached?: number;
+    native_tokens_reasoning?: number;
     total_cost?: number;
     currency?: string;
   };
@@ -157,7 +175,7 @@ export class OpenRouterAdapter extends BaseAdapter {
     apiKey: string,
     options?: { httpReferer?: string; xTitle?: string }
   ) {
-    super(apiKey, 'openai/gpt-5.5');
+    super(apiKey, 'openai/gpt-5.6-sol');
     this.httpReferer = options?.httpReferer?.trim() || 'https://synapticlabs.ai';
     this.xTitle = options?.xTitle?.trim() || BRAND_NAME;
     this.initializeCache();
@@ -175,8 +193,7 @@ export class OpenRouterAdapter extends BaseAdapter {
 
       const baseModel = options?.model || this.currentModel;
 
-      // Add :online suffix for web search
-      const model = options?.webSearch ? `${baseModel}:online` : baseModel;
+      const model = options?.webSearch ? baseModel.replace(/:online$/, '') : baseModel;
 
       // Handle post-stream tool execution: if detectedToolCalls are provided, execute only tools
       if (options?.detectedToolCalls && options.detectedToolCalls.length > 0) {
@@ -190,7 +207,7 @@ export class OpenRouterAdapter extends BaseAdapter {
 
       const requestBody = {
         model,
-        messages: this.buildMessages(prompt, options?.systemPrompt),
+        messages: this.applyPromptCaching(this.buildMessages(prompt, options?.systemPrompt), baseModel),
         temperature: options?.temperature,
         max_tokens: options?.maxTokens,
         top_p: options?.topP,
@@ -198,8 +215,9 @@ export class OpenRouterAdapter extends BaseAdapter {
         presence_penalty: options?.presencePenalty,
         response_format: options?.jsonMode ? { type: 'json_object' } : undefined,
         stop: options?.stopSequences,
-        tools: options?.tools ? this.convertTools(options.tools) : undefined,
-        usage: { include: true } // Enable token usage and cost tracking
+        tools: this.buildRequestTools(options),
+        usage: { include: true }, // Enable token usage and cost tracking
+        ...this.getReasoningRequestParams(baseModel, options, false)
       };
 
       const response = await this.request<OpenRouterResponse>({
@@ -234,9 +252,12 @@ export class OpenRouterAdapter extends BaseAdapter {
 
       return this.buildLLMResponse(
         text,
-        baseModel, // Use base model name, not :online version
+        baseModel,
         usage,
-        { webSearchResults },
+        {
+          webSearchResults,
+          thinking: this.extractReasoningText(data.choices[0]) || undefined
+        },
         finishReason as 'stop' | 'length' | 'tool_calls' | 'content_filter'
       );
     } catch (error) {
@@ -257,8 +278,7 @@ export class OpenRouterAdapter extends BaseAdapter {
 
       const baseModel = options?.model || this.currentModel;
 
-      // Add :online suffix for web search
-      const model = options?.webSearch ? `${baseModel}:online` : baseModel;
+      const model = options?.webSearch ? baseModel.replace(/:online$/, '') : baseModel;
 
       let messages = options?.conversationHistory || this.buildMessages(prompt, options?.systemPrompt);
 
@@ -270,6 +290,8 @@ export class OpenRouterAdapter extends BaseAdapter {
           messages = [{ role: 'system', content: options.systemPrompt }, ...messages];
         }
       }
+
+      messages = this.applyPromptCaching(messages, baseModel);
 
       // Check if this model requires reasoning preservation (Gemini via OpenRouter)
       const needsReasoning = ReasoningPreserver.requiresReasoningPreservation(baseModel, 'openrouter');
@@ -285,10 +307,10 @@ export class OpenRouterAdapter extends BaseAdapter {
         presence_penalty: options?.presencePenalty,
         response_format: options?.jsonMode ? { type: 'json_object' } : undefined,
         stop: options?.stopSequences,
-        tools: options?.tools ? this.convertTools(options.tools) : undefined,
+        tools: this.buildRequestTools(options),
         stream: true,
         // Enable reasoning for Gemini models to capture thought signatures
-        ...ReasoningPreserver.getReasoningRequestParams(baseModel, 'openrouter', hasTools || false)
+        ...this.getReasoningRequestParams(baseModel, options, hasTools || false)
       };
 
       const nodeStream = await this.requestStream({
@@ -307,7 +329,7 @@ export class OpenRouterAdapter extends BaseAdapter {
 
       // Track generation ID for async usage retrieval
       let generationId: string | null = null;
-      let usageFetchTriggered = false;
+      let hasInlineUsage = false;
       // Track reasoning data for models that need preservation (Gemini via OpenRouter)
       // Gemini requires TWO different fields for tool continuations:
       // - reasoning_details: array of reasoning objects from OpenRouter
@@ -315,8 +337,20 @@ export class OpenRouterAdapter extends BaseAdapter {
       let capturedReasoning: OpenRouterReasoningEntry[] | undefined = undefined;
       let capturedThoughtSignature: string | undefined = undefined;
 
+      const webSources = new Map<string, SearchResult>();
       yield* this.processNodeStream(nodeStream, {
         debugLabel: 'OpenRouter',
+        yieldMetadataUpdates: true,
+        extractMetadata: (parsed) => {
+          if (!options?.webSearch) return null;
+          const response = parsed as OpenRouterResponse;
+          for (const source of this.extractOpenRouterSources(response)) webSources.set(source.url, source);
+          return webSources.size > 0 ? { webSearchResults: Array.from(webSources.values()) } : null;
+        },
+        // `usage: { include: true }` puts the usage frame (tokens, cached_tokens,
+        // cost) after the finish_reason frame; complete on [DONE] so it is on the
+        // completion chunk rather than only on the async generation fetch.
+        usageArrivesAfterFinish: true,
 
         extractContent: (parsed) => {
           const response = parsed as OpenRouterResponse;
@@ -428,11 +462,16 @@ export class OpenRouterAdapter extends BaseAdapter {
                   }
                 ) as unknown as OpenRouterToolCall[];
               }
-              return toolCalls as unknown as SSEToolCall[];
+              return toolCalls;
             }
           }
           return null;
         },
+
+        // OpenRouter documents mid-stream failures as an {"error":{"code":..,
+        // "message":..}} frame delivered over an already-200 response (the upstream
+        // provider failed after routing succeeded).
+        extractError: (parsed) => extractStreamErrorMessage(parsed, 'OpenRouter streaming error'),
 
         extractFinishReason: (parsed) => {
           const response = parsed as OpenRouterResponse;
@@ -454,28 +493,35 @@ export class OpenRouterAdapter extends BaseAdapter {
 
               }
 
-              // When we detect completion, trigger async usage fetch (only once)
-              if (generationId && options?.onUsageAvailable && !usageFetchTriggered) {
-                usageFetchTriggered = true;
-                // Fire and forget - don't await
-                this.fetchAndNotifyUsage(generationId, baseModel, options.onUsageAvailable).catch(() => undefined);
-              }
-
               return choice.finish_reason;
             }
           }
           return null;
         },
 
-        extractUsage: (_parsed) => {
-          // OpenRouter doesn't include usage in streaming responses
-          // We'll fetch it asynchronously using the generation ID when completion is detected
-          return undefined;
+        extractUsage: (parsed) => {
+          // With `usage: { include: true }` OpenRouter appends a final chunk
+          // carrying usage (tokens, cached_tokens, cost). It arrives after the
+          // finish_reason chunk; wait for [DONE] and prefer this inline report.
+          // A separate generation fetch is only a fallback when it is absent.
+          const inlineUsage = (parsed as OpenRouterResponse).usage;
+          if (inlineUsage && (typeof inlineUsage.prompt_tokens === 'number'
+            || typeof inlineUsage.completion_tokens === 'number')) hasInlineUsage = true;
+          return inlineUsage;
         },
 
         // Extract reasoning from reasoning_details array (OpenRouter unified format)
         extractReasoning: (parsed) => {
           const response = parsed as OpenRouterResponse;
+          const directReasoning =
+            response.choices?.[0]?.delta?.reasoning ||
+            response.choices?.[0]?.delta?.reasoning_content ||
+            response.choices?.[0]?.message?.reasoning ||
+            response.choices?.[0]?.message?.reasoning_content;
+          if (directReasoning) {
+            return { text: directReasoning, complete: false };
+          }
+
           // Check for reasoning_details in delta or message
           const reasoningDetails =
             response.choices?.[0]?.delta?.reasoning_details ||
@@ -516,14 +562,84 @@ export class OpenRouterAdapter extends BaseAdapter {
         }
       });
 
+      // The final inline usage frame arrives after finish_reason. Only fetch
+      // separately when that frame was absent; the callback otherwise replaces
+      // the aggregate cost for a multi-response turn.
+      if (!hasInlineUsage && generationId && options?.onUsageAvailable) {
+        this.fetchAndNotifyUsage(generationId, baseModel, options.onUsageAvailable).catch(() => undefined);
+      }
+
     } catch (error) {
       this.handleError(error, 'streaming generation');
     }
   }
 
+  private getReasoningRequestParams(
+    model: string,
+    options: GenerateOptions | undefined,
+    hasTools: boolean
+  ): Record<string, unknown> {
+    // This model supports a binary high/none reasoning setting, even though
+    // the router's unified schema permits additional effort levels.
+    if (model.replace(/:online$/, '') === 'mistralai/mistral-large-4-0') {
+      if (options?.enableThinking === undefined) return {};
+      return { reasoning: { effort: options.enableThinking ? 'high' : 'none', exclude: false } };
+    }
+    if (options?.enableThinking) {
+      return {
+        reasoning: {
+          effort: options.thinkingEffort || 'medium',
+          exclude: false
+        }
+      };
+    }
+
+    return ReasoningPreserver.getReasoningRequestParams(model, 'openrouter', hasTools);
+  }
+
+  private extractReasoningText(choice: OpenRouterChoice | undefined): string {
+    if (!choice) {
+      return '';
+    }
+
+    const direct = choice.message?.reasoning || choice.message?.reasoning_content;
+    if (direct) {
+      return direct;
+    }
+
+    const details = choice.message?.reasoning_details || choice.reasoning_details || [];
+    return details
+      .map(entry => entry.type === 'reasoning.summary' ? entry.summary || entry.text || '' : entry.text || '')
+      .join('');
+  }
+
   /**
    * Fetch usage data and notify via callback - runs asynchronously after streaming completes
    */
+  /**
+   * Anthropic models only cache a prompt prefix at an explicit breakpoint.
+   * OpenRouter forwards `cache_control` from a content-part array, so mark the
+   * system message as the breakpoint: upstream prefix order is tools → system
+   * → messages, so this one marker caches the tool catalog too. Other models
+   * (OpenAI, Gemini, DeepSeek, …) cache automatically and ignore the marker;
+   * it is only added for `anthropic/*` so no other upstream sees an
+   * unexpected content shape.
+   */
+  private applyPromptCaching<T extends Record<string, unknown>>(messages: T[], baseModel: string): T[] {
+    if (!baseModel.startsWith('anthropic/')) {
+      return messages;
+    }
+    return messages.map(message => {
+      if (message.role !== 'system' || typeof message.content !== 'string' || !message.content) {
+        return message;
+      }
+      return {
+        ...message,
+        content: [{ type: 'text', text: message.content, cache_control: { type: 'ephemeral' } }]
+      };
+    });
+  }
+
   private async fetchAndNotifyUsage(
     generationId: string,
     model: string,
@@ -540,21 +656,19 @@ export class OpenRouterAdapter extends BaseAdapter {
       completionTokens: stats.completionTokens,
       totalTokens: stats.totalTokens
     };
-
-    // Calculate cost - prefer provider total_cost when present, otherwise fall back to pricing calculation
-    let cost: CostDetails | undefined;
-    if (stats.totalCost !== undefined) {
-      const calculatedCost = await this.calculateCost(usage, model);
-      if (calculatedCost) {
-        cost = {
-          ...calculatedCost,
-          totalCost: stats.totalCost,
-          currency: stats.currency || calculatedCost.currency
-        };
-      }
-    } else {
-      cost = await this.calculateCost(usage, model) ?? undefined;
+    if (stats.cachedTokens) {
+      usage.cacheReadTokens = stats.cachedTokens;
+      usage.cachedTokens = stats.cachedTokens;
     }
+    if (stats.reasoningTokens) {
+      usage.reasoningTokens = stats.reasoningTokens;
+    }
+    // The provider's own price wins; LLMCostCalculator honours providerCost.
+    if (stats.totalCost !== undefined) {
+      usage.providerCost = { totalCost: stats.totalCost, currency: stats.currency || 'USD' };
+    }
+
+    const cost = await this.calculateCost(usage, model) ?? undefined;
 
     // Notify via callback
     onUsageAvailable(usage, cost);
@@ -568,6 +682,8 @@ export class OpenRouterAdapter extends BaseAdapter {
     promptTokens: number;
     completionTokens: number;
     totalTokens: number;
+    cachedTokens?: number;
+    reasoningTokens?: number;
     totalCost?: number;
     currency?: string;
   } | null> {
@@ -613,6 +729,8 @@ export class OpenRouterAdapter extends BaseAdapter {
         // OpenRouter returns: tokens_prompt, tokens_completion, native_tokens_prompt, native_tokens_completion
         const promptTokens = data.data.native_tokens_prompt || data.data.tokens_prompt || 0;
         const completionTokens = data.data.native_tokens_completion || data.data.tokens_completion || 0;
+        const cachedTokens = data.data.native_tokens_cached || undefined;
+        const reasoningTokens = data.data.native_tokens_reasoning || undefined;
         const totalCost = data.data.total_cost ?? undefined;
         const currency = 'USD';
 
@@ -621,6 +739,8 @@ export class OpenRouterAdapter extends BaseAdapter {
             promptTokens,
             completionTokens,
             totalTokens: promptTokens + completionTokens,
+            cachedTokens,
+            reasoningTokens,
             totalCost,
             currency
           };
@@ -804,7 +924,10 @@ export class OpenRouterAdapter extends BaseAdapter {
    */
   private extractOpenRouterSources(response: OpenRouterResponse): SearchResult[] {
     try {
-      const annotations = response.choices?.[0]?.message?.annotations || [];
+      const annotations = response.choices?.flatMap(choice => [
+        ...(choice.message?.annotations || []),
+        ...(choice.delta?.annotations || [])
+      ]) || [];
       const sources = annotations
         .filter((ann): ann is OpenRouterAnnotation & { type: 'url_citation'; url_citation: NonNullable<OpenRouterAnnotation['url_citation']> } => ann.type === 'url_citation')
         .map((ann) => {
@@ -823,25 +946,19 @@ export class OpenRouterAdapter extends BaseAdapter {
     }
   }
 
+  private buildRequestTools(options?: GenerateOptions): Array<OpenRouterTool | { type: 'openrouter:web_search' }> | undefined {
+    const tools: Array<OpenRouterTool | { type: 'openrouter:web_search' }> = options?.tools
+      ? this.convertTools(options.tools)
+      : [];
+    if (options?.webSearch) tools.push({ type: 'openrouter:web_search' });
+    return tools.length > 0 ? tools : undefined;
+  }
+
   /**
    * Get model pricing
    */
   getModelPricing(modelId: string): Promise<ModelPricing | null> {
-    try {
-      const models = ModelRegistry.getProviderModels('openrouter');
-      const model = models.find(m => m.apiName === modelId);
-      if (!model) {
-        return Promise.resolve(null);
-      }
-
-      return Promise.resolve({
-        rateInputPerMillion: model.inputCostPerMillion,
-        rateOutputPerMillion: model.outputCostPerMillion,
-        currency: 'USD'
-      });
-    } catch {
-      return Promise.resolve(null);
-    }
+    return Promise.resolve(getRegistryModelPricing('openrouter', modelId));
   }
 
   private convertTools(tools: Tool[]): OpenRouterTool[] {
@@ -876,7 +993,7 @@ function toOpenRouterResponse(value: unknown): OpenRouterResponse {
     return {};
   }
 
-  return value as OpenRouterResponse;
+  return value;
 }
 
 function parseToolArguments(value: unknown): Record<string, unknown> {

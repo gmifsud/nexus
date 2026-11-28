@@ -1,5 +1,4 @@
 export class SQLiteTransactionCoordinator {
-  private transactionDepth = 0;
   private transactionLock: Promise<void> = Promise.resolve();
 
   async run<T>(
@@ -8,20 +7,7 @@ export class SQLiteTransactionCoordinator {
     rollbackTransaction: () => Promise<void>,
     fn: () => Promise<T>
   ): Promise<T> {
-    if (this.transactionDepth > 0) {
-      return fn();
-    }
-
-    let releaseLock: (() => void) | undefined;
-    const previousLock = this.transactionLock;
-    this.transactionLock = new Promise<void>(resolve => {
-      releaseLock = resolve;
-    });
-
-    try {
-      await previousLock;
-
-      this.transactionDepth++;
+    return this.exclusive(async () => {
       await beginTransaction();
 
       try {
@@ -31,9 +17,24 @@ export class SQLiteTransactionCoordinator {
       } catch (error) {
         await rollbackTransaction();
         throw error;
-      } finally {
-        this.transactionDepth--;
       }
+    });
+  }
+
+  /**
+   * Run `fn` with no transaction open and none able to start until it ends.
+   * For statements SQLite refuses inside a transaction, such as VACUUM.
+   */
+  async exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    let releaseLock: (() => void) | undefined;
+    const previousLock = this.transactionLock;
+    this.transactionLock = new Promise<void>(resolve => {
+      releaseLock = resolve;
+    });
+
+    try {
+      await previousLock;
+      return await fn();
     } finally {
       releaseLock?.();
     }
